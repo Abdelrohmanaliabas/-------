@@ -25,8 +25,23 @@ class DownloadService {
   /// Locates an existing offline local audio file for a song by ID, path, or title
   static Future<String?> findOfflinePathForSong(Song song) async {
     try {
+      bool isValidAudioFile(String path) {
+        final f = File(path);
+        if (!f.existsSync()) return false;
+        // Purge invalid/empty 0-byte files
+        if (f.lengthSync() < 10240) {
+          try {
+            f.deleteSync();
+          } catch (_) {}
+          return false;
+        }
+        return true;
+      }
+
       // 1. Explicit localFilePath
-      if (song.localFilePath != null && song.localFilePath!.isNotEmpty && File(song.localFilePath!).existsSync()) {
+      if (song.localFilePath != null &&
+          song.localFilePath!.isNotEmpty &&
+          isValidAudioFile(song.localFilePath!)) {
         return song.localFilePath;
       }
 
@@ -37,17 +52,17 @@ class DownloadService {
       // 2. By sanitized song ID
       final idSanitized = song.id.replaceAll(RegExp(r'[^\w\s]+'), '_');
       final idPath = '${offlineDir.path}/$idSanitized.mp3';
-      if (File(idPath).existsSync()) return idPath;
+      if (isValidAudioFile(idPath)) return idPath;
 
       // 3. By sanitized title & artist
       final titleArtist = '${song.title}_${song.artist}'.replaceAll(RegExp(r'[^\w\s\u0600-\u06FF]+'), '_').trim();
       final titleArtistPath = '${offlineDir.path}/$titleArtist.mp3';
-      if (File(titleArtistPath).existsSync()) return titleArtistPath;
+      if (isValidAudioFile(titleArtistPath)) return titleArtistPath;
 
       // 4. By sanitized title alone
       final titleOnly = song.title.replaceAll(RegExp(r'[^\w\s\u0600-\u06FF]+'), '_').trim();
       final titlePath = '${offlineDir.path}/$titleOnly.mp3';
-      if (File(titlePath).existsSync()) return titlePath;
+      if (isValidAudioFile(titlePath)) return titlePath;
     } catch (_) {}
 
     return null;
@@ -73,11 +88,14 @@ class DownloadService {
       final List<dynamic> list = jsonDecode(jsonString);
       final songs = list.map((item) => Song.fromJson(item as Map<String, dynamic>)).toList();
 
-      // Verify files still exist on disk
+      // Verify files still exist on disk and have valid size (>10KB)
       final validSongs = <Song>[];
       for (final song in songs) {
-        if (song.localFilePath != null && File(song.localFilePath!).existsSync()) {
-          validSongs.add(song.copyWith(isDownloaded: true));
+        if (song.localFilePath != null) {
+          final f = File(song.localFilePath!);
+          if (f.existsSync() && f.lengthSync() > 10240) {
+            validSongs.add(song.copyWith(isDownloaded: true));
+          }
         }
       }
       return validSongs;

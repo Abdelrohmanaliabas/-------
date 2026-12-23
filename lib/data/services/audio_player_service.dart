@@ -114,18 +114,20 @@ class AudioPlayerService {
   }
 
   Future<AudioSource> _createAudioSource(Song song, {bool isFallback = false}) async {
-    // 1. Check if song has an existing offline file on device (favorites/downloads)
-    final offlinePath = await DownloadService.findOfflinePathForSong(song);
-    if (offlinePath != null && File(offlinePath).existsSync()) {
-      debugPrint('⚡ Playing local offline file: $offlinePath');
-      final localSong = song.copyWith(
-        localFilePath: offlinePath,
-        isDownloaded: true,
-      );
-      return AudioSource.uri(
-        Uri.file(offlinePath),
-        tag: _buildMediaItem(localSong),
-      );
+    // 1. Check if song has an existing offline file on device (skip if this is a fallback attempt)
+    if (!isFallback) {
+      final offlinePath = await DownloadService.findOfflinePathForSong(song);
+      if (offlinePath != null && File(offlinePath).existsSync()) {
+        debugPrint('⚡ Playing local offline file: $offlinePath');
+        final localSong = song.copyWith(
+          localFilePath: offlinePath,
+          isDownloaded: true,
+        );
+        return AudioSource.uri(
+          Uri.file(offlinePath),
+          tag: _buildMediaItem(localSong),
+        );
+      }
     }
 
     if (isFallback) {
@@ -274,6 +276,13 @@ class AudioPlayerService {
         return;
       }
       debugPrint('Playback error for "${song.title}": $e — attempting fallback resolve…');
+      // If an offline file was corrupted, delete it so playback can stream online
+      final offlinePath = await DownloadService.findOfflinePathForSong(song);
+      if (offlinePath != null) {
+        try {
+          File(offlinePath).deleteSync();
+        } catch (_) {}
+      }
       SongAudioResolver.clearCache(song);
       if (song.id.startsWith('yt_')) {
         AudioStreamingProxy.evictCache(song.id.substring(3));

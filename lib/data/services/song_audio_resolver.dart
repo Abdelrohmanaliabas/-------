@@ -484,42 +484,7 @@ class SongAudioResolver {
       } catch (_) {}
     }
 
-    // 1. Direct HTTP stream download (Apple CDN / Deezer / Internet Archive) – ultra fast & reliable
-    final directUrl = info.url.isNotEmpty ? info.url : song.audioUrl;
-    if (directUrl.isNotEmpty &&
-        (directUrl.startsWith('http://') || directUrl.startsWith('https://'))) {
-      final client = http.Client();
-      try {
-        final request = http.Request('GET', Uri.parse(directUrl));
-        final response = await client.send(request).timeout(const Duration(seconds: 20));
-        final total = response.contentLength ?? 0;
-        var received = 0;
-        final sink = targetFile.openWrite();
-
-        await for (final chunk in response.stream) {
-          sink.add(chunk);
-          received += chunk.length;
-          if (total > 0 && onProgress != null) {
-            onProgress((received / total).clamp(0.0, 1.0));
-          }
-        }
-        await sink.flush();
-        await sink.close();
-        debugPrint('✅ Downloaded "${song.title}" via direct HTTP stream');
-        return duration;
-      } catch (e) {
-        debugPrint('Direct HTTP download error: $e');
-        if (targetFile.existsSync()) {
-          try {
-            targetFile.deleteSync();
-          } catch (_) {}
-        }
-      } finally {
-        client.close();
-      }
-    }
-
-    // 2. YouTube video stream download fallback
+    // 1. YouTube video stream download – use native streamsClient for proper headers & chunking
     if (videoId != null) {
       try {
         final manifest = await yt.videos.streamsClient
@@ -542,17 +507,68 @@ class SongAudioResolver {
           }
           await sink.flush();
           await sink.close();
-          debugPrint('✅ Downloaded "${song.title}" via YouTube streamsClient');
-          return duration;
+
+          if (received > 10240 && targetFile.existsSync() && targetFile.lengthSync() > 10240) {
+            debugPrint('✅ Downloaded "${song.title}" via YouTube streamsClient ($received bytes)');
+            return duration;
+          } else {
+            if (targetFile.existsSync()) {
+              try { targetFile.deleteSync(); } catch (_) {}
+            }
+          }
         }
       } catch (e) {
         debugPrint('YouTube streamsClient download error for ${videoId.value}: $e');
-        // If file was partially written, delete it
         if (targetFile.existsSync()) {
           try {
             targetFile.deleteSync();
           } catch (_) {}
         }
+      }
+    }
+
+    // 2. Direct HTTP stream download (Deezer / Albumaty / Internet Archive) – non-googlevideo only
+    final directUrl = info.url.isNotEmpty ? info.url : song.audioUrl;
+    if (directUrl.isNotEmpty &&
+        (directUrl.startsWith('http://') || directUrl.startsWith('https://')) &&
+        !directUrl.contains('googlevideo.com')) {
+      final client = http.Client();
+      try {
+        final request = http.Request('GET', Uri.parse(directUrl));
+        final response = await client.send(request).timeout(const Duration(seconds: 25));
+        if (response.statusCode >= 200 && response.statusCode < 300) {
+          final total = response.contentLength ?? 0;
+          var received = 0;
+          final sink = targetFile.openWrite();
+
+          await for (final chunk in response.stream) {
+            sink.add(chunk);
+            received += chunk.length;
+            if (total > 0 && onProgress != null) {
+              onProgress((received / total).clamp(0.0, 1.0));
+            }
+          }
+          await sink.flush();
+          await sink.close();
+
+          if (received > 10240 && targetFile.existsSync() && targetFile.lengthSync() > 10240) {
+            debugPrint('✅ Downloaded "${song.title}" via direct HTTP stream ($received bytes)');
+            return duration;
+          } else {
+            if (targetFile.existsSync()) {
+              try { targetFile.deleteSync(); } catch (_) {}
+            }
+          }
+        }
+      } catch (e) {
+        debugPrint('Direct HTTP download error: $e');
+        if (targetFile.existsSync()) {
+          try {
+            targetFile.deleteSync();
+          } catch (_) {}
+        }
+      } finally {
+        client.close();
       }
     }
 

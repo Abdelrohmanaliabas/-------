@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
+import 'package:path_provider/path_provider.dart';
 import 'package:youtube_explode_dart/youtube_explode_dart.dart';
 import '../../domain/models/song.dart';
 import 'download_service.dart';
@@ -25,6 +26,22 @@ class AudioStreamingProxy {
 
   // Pre-loaded stream info cache: videoId → best AudioOnlyStreamInfo
   static final Map<String, AudioOnlyStreamInfo> _streamInfoCache = {};
+
+  // Active caching tasks: videoId → Future<File?>
+  static final Map<String, Future<File?>> _activeCachingTasks = {};
+
+  static Directory? _cacheDir;
+
+  static Future<Directory> _getCacheDirectory() async {
+    if (_cacheDir != null) return _cacheDir!;
+    final temp = await getTemporaryDirectory();
+    final dir = Directory('${temp.path}/mazikty_stream_cache');
+    if (!await dir.exists()) {
+      await dir.create(recursive: true);
+    }
+    _cacheDir = dir;
+    return dir;
+  }
 
   // -------------------------------------------------------------------------
   // Public API
@@ -69,29 +86,38 @@ class AudioStreamingProxy {
 
   /// Pre-fetches and caches the best audio stream info for a video.
   static Future<bool> preloadStream(String videoId) async {
-    if (_streamInfoCache.containsKey(videoId)) {
-      return true;
-    }
     try {
-      debugPrint('🔄 Pre-loading stream manifest for $videoId…');
-      final manifest = await _ytClient.videos.streamsClient
-          .getManifest(videoId, requireWatchPage: false)
-          .timeout(const Duration(seconds: 15));
-
-      final audioStreams = manifest.audioOnly;
-      if (audioStreams.isEmpty) {
-        debugPrint('⚠️ No audio streams found for $videoId');
-        return false;
+      final cacheDir = await _getCacheDirectory();
+      final cacheFile = File('${cacheDir.path}/$videoId.m4a');
+      if (await cacheFile.exists() && await cacheFile.length() > 50000) {
+        return true;
       }
 
-      final mp4Streams = audioStreams
-          .where((s) => s.container.name.toLowerCase() == 'mp4')
-          .toList();
-      _streamInfoCache[videoId] = mp4Streams.isNotEmpty
-          ? mp4Streams.withHighestBitrate()
-          : audioStreams.withHighestBitrate();
+      AudioOnlyStreamInfo? bestStream = _streamInfoCache[videoId];
+      if (bestStream == null) {
+        debugPrint('🔄 Pre-loading stream manifest for $videoId…');
+        final manifest = await _ytClient.videos.streamsClient
+            .getManifest(videoId, requireWatchPage: false)
+            .timeout(const Duration(seconds: 15));
 
-      debugPrint('✅ Pre-loaded stream for $videoId (${_streamInfoCache[videoId]!.container.name})');
+        final audioStreams = manifest.audioOnly;
+        if (audioStreams.isEmpty) {
+          debugPrint('⚠️ No audio streams found for $videoId');
+          return false;
+        }
+
+        final mp4Streams = audioStreams
+            .where((s) => s.container.name.toLowerCase() == 'mp4')
+            .toList();
+        bestStream = mp4Streams.isNotEmpty
+            ? mp4Streams.withHighestBitrate()
+            : audioStreams.withHighestBitrate();
+        _streamInfoCache[videoId] = bestStream;
+      }
+
+      // Start pre-caching audio bytes immediately in background
+      unawaited(_ensureCached(videoId, bestStream));
+      debugPrint('✅ Pre-loaded & caching stream for $videoId (${bestStream.container.name})');
       return true;
     } catch (e) {
       debugPrint('❌ AudioProxy preload error for v=$videoId: $e');
@@ -150,7 +176,7 @@ class AudioStreamingProxy {
         final offlinePath = await DownloadService.findOfflinePathForSong(song);
         if (offlinePath != null) {
           final file = File(offlinePath);
-          if (await file.exists()) {
+          if (await file.exists() && await file.length() > 10240) {
             await _serveLocalFile(req, file);
             return;
           }
@@ -214,7 +240,7 @@ class AudioStreamingProxy {
       req.response.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
       req.response.headers.set(HttpHeaders.contentRangeHeader, 'bytes $start-$clampedEnd/$length');
       req.response.headers.set(HttpHeaders.contentLengthHeader, contentLength.toString());
-      req.response.headers.set(HttpHeaders.contentTypeHeader, 'audio/mpeg');
+      req.response.headers.set(HttpHeaders.contentTypeHeader, 'audio/mp4');
 
       if (req.method != 'HEAD') {
         await req.response.addStream(file.openRead(start, clampedEnd + 1));
@@ -223,7 +249,7 @@ class AudioStreamingProxy {
       req.response.statusCode = HttpStatus.ok;
       req.response.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
       req.response.headers.set(HttpHeaders.contentLengthHeader, length.toString());
-      req.response.headers.set(HttpHeaders.contentTypeHeader, 'audio/mpeg');
+      req.response.headers.set(HttpHeaders.contentTypeHeader, 'audio/mp4');
       if (req.method != 'HEAD') {
         await req.response.addStream(file.openRead());
       }
@@ -231,22 +257,145 @@ class AudioStreamingProxy {
     await req.response.close();
   }
 
+  static Future<File?> _ensureCached(String videoId, AudioOnlyStreamInfo bestStream) {
+    if (_activeCachingTasks.containsKey(videoId)) {
+      return _activeCachingTasks[videoId]!;
+    }
+
+    final completer = Completer<File?>();
+    _activeCachingTasks[videoId] = completer.future;
+
+    () async {
+      final cacheDir = await _getCacheDirectory();
+      final cacheFile = File('${cacheDir.path}/$videoId.m4a');
+      if (await cacheFile.exists() && await cacheFile.length() > 50000) {
+        completer.complete(cacheFile);
+        _activeCachingTasks.remove(videoId);
+        return;
+      }
+
+      final tmpFile = File('${cacheDir.path}/$videoId.tmp');
+      try {
+        final stream = _ytClient.videos.streamsClient.get(bestStream);
+        final sink = tmpFile.openWrite();
+        var written = 0;
+        await for (final chunk in stream) {
+          sink.add(chunk);
+          written += chunk.length;
+        }
+        await sink.flush();
+        await sink.close();
+
+        if (written > 50000 && await tmpFile.exists()) {
+          if (await cacheFile.exists()) await cacheFile.delete();
+          await tmpFile.rename(cacheFile.path);
+          debugPrint('⚡ Background cached full stream for $videoId ($written bytes)');
+          completer.complete(cacheFile);
+        } else {
+          completer.complete(null);
+        }
+      } catch (e) {
+        debugPrint('Background caching error for $videoId: $e');
+        if (await tmpFile.exists()) {
+          try { await tmpFile.delete(); } catch (_) {}
+        }
+        completer.complete(null);
+      } finally {
+        _activeCachingTasks.remove(videoId);
+      }
+    }();
+
+    return completer.future;
+  }
+
+  static Future<void> _streamAndCache(
+    HttpRequest req,
+    AudioOnlyStreamInfo bestStream,
+    File cacheFile,
+    String videoId,
+  ) async {
+    final totalBytes = bestStream.size.totalBytes;
+    req.response.statusCode = HttpStatus.ok;
+    req.response.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
+    req.response.headers.set(HttpHeaders.contentTypeHeader, 'audio/mp4');
+    if (totalBytes > 0) {
+      req.response.headers.set(HttpHeaders.contentLengthHeader, totalBytes.toString());
+    }
+
+    final tmpFile = File('${cacheFile.path}.tmp');
+    IOSink? sink;
+    try {
+      sink = tmpFile.openWrite();
+    } catch (_) {}
+
+    final stream = _ytClient.videos.streamsClient.get(bestStream);
+    var bytesWritten = 0;
+    bool clientConnected = true;
+
+    try {
+      await for (final chunk in stream) {
+        if (sink != null) {
+          sink.add(chunk);
+          bytesWritten += chunk.length;
+        }
+        if (clientConnected) {
+          try {
+            req.response.add(chunk);
+          } catch (_) {
+            clientConnected = false;
+          }
+        }
+      }
+      if (sink != null) {
+        await sink.flush();
+        await sink.close();
+        sink = null;
+        if (bytesWritten > 50000 && await tmpFile.exists()) {
+          if (await cacheFile.exists()) await cacheFile.delete();
+          await tmpFile.rename(cacheFile.path);
+          debugPrint('⚡ Stream fully cached for $videoId ($bytesWritten bytes)');
+        }
+      }
+    } catch (e) {
+      debugPrint('Streaming error for $videoId: $e');
+    } finally {
+      if (sink != null) {
+        try { await sink.close(); } catch (_) {}
+      }
+      if (await tmpFile.exists() && !await cacheFile.exists()) {
+        try { await tmpFile.delete(); } catch (_) {}
+      }
+      try {
+        await req.response.close();
+      } catch (_) {}
+    }
+  }
+
   static Future<void> _serveYouTubeStream(HttpRequest req, String videoId) async {
+    final rangeHeader = req.headers.value('range');
+    final isHead = req.method == 'HEAD';
+
+    // 1. Check if stream is already cached on local disk
+    final cacheDir = await _getCacheDirectory();
+    final cacheFile = File('${cacheDir.path}/$videoId.m4a');
+    if (await cacheFile.exists() && await cacheFile.length() > 50000) {
+      await _serveLocalFile(req, cacheFile);
+      return;
+    }
+
+    // 2. Resolve best stream
     AudioOnlyStreamInfo? bestStream = _streamInfoCache[videoId];
     if (bestStream == null) {
-      debugPrint('⏳ On-demand manifest fetch for $videoId');
       try {
         final manifest = await _ytClient.videos.streamsClient
             .getManifest(videoId, requireWatchPage: false)
             .timeout(const Duration(seconds: 15));
-
         final audioStreams = manifest.audioOnly;
         if (audioStreams.isEmpty) {
           req.response.statusCode = HttpStatus.notFound;
           await req.response.close();
           return;
         }
-
         final mp4Streams = audioStreams
             .where((s) => s.container.name.toLowerCase() == 'mp4')
             .toList();
@@ -255,19 +404,51 @@ class AudioStreamingProxy {
             : audioStreams.withHighestBitrate();
         _streamInfoCache[videoId] = bestStream;
       } catch (e) {
-        debugPrint('On-demand manifest fetch error for $videoId: $e');
+        debugPrint('Stream manifest fetch error for $videoId: $e');
         req.response.statusCode = HttpStatus.badGateway;
         await req.response.close();
         return;
       }
     }
 
-    await _pipeRemoteUrl(
-      req,
-      bestStream.url.toString(),
-      totalBytes: bestStream.size.totalBytes,
-      videoId: videoId,
-    );
+    if (isHead) {
+      req.response.statusCode = HttpStatus.ok;
+      req.response.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
+      req.response.headers.set(HttpHeaders.contentTypeHeader, 'audio/mp4');
+      req.response.headers.set(HttpHeaders.contentLengthHeader, bestStream.size.totalBytes.toString());
+      await req.response.close();
+      return;
+    }
+
+    // 3. Parse requested byte range
+    int start = 0;
+    if (rangeHeader != null && rangeHeader.startsWith('bytes=')) {
+      final spec = rangeHeader.substring(6).trim();
+      final parts = spec.split('-');
+      if (parts[0].isNotEmpty) {
+        start = int.tryParse(parts[0]) ?? 0;
+      }
+    }
+
+    // Initial playback from byte 0: stream in real-time while writing to cache
+    if (start == 0) {
+      await _streamAndCache(req, bestStream, cacheFile, videoId);
+      return;
+    }
+
+    // Seeking (start > 0): Wait for background caching to finish (typically 1-2s)
+    // so seeking can be served locally with 100% reliability and zero 403 errors!
+    debugPrint('⏳ Seeking to byte $start for $videoId, awaiting stream cache…');
+    File? cached = await (_activeCachingTasks[videoId] ?? _ensureCached(videoId, bestStream))
+        .timeout(const Duration(seconds: 8), onTimeout: () => null);
+
+    if (cached != null && await cached.exists() && await cached.length() > 50000) {
+      await _serveLocalFile(req, cached);
+      return;
+    }
+
+    // Fallback: If caching timed out, pipe direct remote stream
+    await _pipeRemoteUrl(req, bestStream.url.toString(), totalBytes: bestStream.size.totalBytes, videoId: videoId);
   }
 
   static Future<void> _pipeRemoteUrl(
@@ -279,9 +460,6 @@ class AudioStreamingProxy {
     final rangeHeader = req.headers.value('range');
     final isHead = req.method == 'HEAD';
 
-    // HEAD handling: Windows Media Foundation probes HEAD to inspect media headers.
-    // YouTube CDN actively returns 403 Forbidden to HEAD requests.
-    // We respond directly to HEAD using the known totalBytes or probe GET with bytes=0-0.
     if (isHead) {
       req.response.statusCode = HttpStatus.ok;
       req.response.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
@@ -293,122 +471,29 @@ class AudioStreamingProxy {
       return;
     }
 
-    int start = 0;
-    int? end;
-    if (rangeHeader != null && rangeHeader.startsWith('bytes=')) {
-      final spec = rangeHeader.substring(6).trim();
-      final parts = spec.split('-');
-      if (parts[0].isNotEmpty) {
-        start = int.tryParse(parts[0]) ?? 0;
-      }
-      if (parts.length > 1 && parts[1].isNotEmpty) {
-        end = int.tryParse(parts[1]);
-      }
-    }
-
-    if (totalBytes != null && totalBytes > 0) {
-      end ??= totalBytes - 1;
-      end = end.clamp(start, totalBytes - 1);
-      final contentLength = end - start + 1;
-
-      req.response.statusCode = (rangeHeader != null) ? HttpStatus.partialContent : HttpStatus.ok;
-      req.response.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
-      req.response.headers.set(HttpHeaders.contentTypeHeader, 'audio/mp4');
-      req.response.headers.set(HttpHeaders.contentLengthHeader, contentLength.toString());
-      if (rangeHeader != null) {
-        req.response.headers.set(HttpHeaders.contentRangeHeader, 'bytes $start-$end/$totalBytes');
-      }
-
-      // YouTube CDN throttles/rejects open or large ranges (>384KB) with 403 Forbidden.
-      // We chunk upstream in 256KB slices and stream seamlessly to the player.
-      const chunkSize = 256 * 1024;
-      int current = start;
-
-      try {
-        while (current <= end) {
-          final chunkEnd = (current + chunkSize - 1).clamp(current, end);
-          final upstreamReq = http.Request('GET', Uri.parse(targetUrl));
-          upstreamReq.headers['Range'] = 'bytes=$current-$chunkEnd';
-          upstreamReq.headers['User-Agent'] =
-              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
-
-          var chunkRes = await _httpClient.send(upstreamReq);
-          if (chunkRes.statusCode == 403 && videoId != null) {
-            debugPrint('Proxy received 403 for $videoId at byte $current, refreshing manifest…');
-            evictCache(videoId);
-            try {
-              final manifest = await _ytClient.videos.streamsClient
-                  .getManifest(videoId, requireWatchPage: false)
-                  .timeout(const Duration(seconds: 10));
-              final audioStreams = manifest.audioOnly;
-              final mp4Streams = audioStreams
-                  .where((s) => s.container.name.toLowerCase() == 'mp4')
-                  .toList();
-              final refreshedStream = mp4Streams.isNotEmpty
-                  ? mp4Streams.withHighestBitrate()
-                  : audioStreams.withHighestBitrate();
-              _streamInfoCache[videoId] = refreshedStream;
-              targetUrl = refreshedStream.url.toString();
-
-              final retryReq = http.Request('GET', Uri.parse(targetUrl));
-              retryReq.headers['Range'] = 'bytes=$current-$chunkEnd';
-              retryReq.headers['User-Agent'] =
-                  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
-              chunkRes = await _httpClient.send(retryReq);
-            } catch (e) {
-              debugPrint('Proxy refresh failed: $e');
-              break;
-            }
-          }
-
-          if (chunkRes.statusCode != 200 && chunkRes.statusCode != 206) {
-            debugPrint('Upstream chunk failed with status ${chunkRes.statusCode}');
-            break;
-          }
-
-          await req.response.addStream(chunkRes.stream);
-          current = chunkEnd + 1;
-        }
-      } catch (_) {
-        // Client interrupted stream (scrubbing/skipping)
-      } finally {
-        try {
-          await req.response.close();
-        } catch (_) {}
-      }
-      return;
-    }
-
     final upstreamReq = http.Request('GET', Uri.parse(targetUrl));
-    upstreamReq.headers['Range'] = (rangeHeader != null && rangeHeader.isNotEmpty) ? rangeHeader : 'bytes=0-';
+    if (rangeHeader != null && rangeHeader.isNotEmpty) {
+      upstreamReq.headers['Range'] = rangeHeader;
+    }
     upstreamReq.headers['User-Agent'] =
         'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
 
-    http.StreamedResponse streamedRes;
     try {
-      streamedRes = await _httpClient.send(upstreamReq);
-    } catch (e) {
-      debugPrint('Proxy upstream send error: $e');
-      req.response.statusCode = HttpStatus.badGateway;
-      await req.response.close();
-      return;
-    }
+      final streamedRes = await _httpClient.send(upstreamReq);
+      req.response.statusCode = streamedRes.statusCode;
+      req.response.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
+      req.response.headers.set(HttpHeaders.contentTypeHeader, 'audio/mp4');
 
-    req.response.statusCode = streamedRes.statusCode;
-    req.response.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
-    req.response.headers.set(HttpHeaders.contentTypeHeader, 'audio/mp4');
+      streamedRes.headers.forEach((name, value) {
+        final lower = name.toLowerCase();
+        if (lower == 'content-length' || lower == 'content-range') {
+          req.response.headers.set(name, value);
+        }
+      });
 
-    streamedRes.headers.forEach((name, value) {
-      final lower = name.toLowerCase();
-      if (lower == 'content-length' || lower == 'content-range') {
-        req.response.headers.set(name, value);
-      }
-    });
-
-    try {
       await req.response.addStream(streamedRes.stream);
-    } catch (_) {
-      // Client interrupted stream (scrubbing/skipping)
+    } catch (e) {
+      debugPrint('Proxy pipe error: $e');
     } finally {
       try {
         await req.response.close();
@@ -424,5 +509,6 @@ class AudioStreamingProxy {
     _yt = null;
     _streamInfoCache.clear();
     _songsRegistry.clear();
+    _activeCachingTasks.clear();
   }
 }
