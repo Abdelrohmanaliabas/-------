@@ -1,29 +1,27 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:io';
-import 'package:flutter/foundation.dart';
-import 'package:path_provider/path_provider.dart';
-import 'package:shared_preferences/shared_preferences.dart';
+
 import '../../core/utils/app_exceptions.dart';
 import '../../domain/models/song.dart';
-import 'song_audio_resolver.dart';
+import 'offline_store.dart';
 
+/// Public surface the rest of the app uses for offline audio.
+///
+/// The storage engine lives in [OfflineStore]; this class keeps the API the
+/// player, the downloads screen and the favourites flow already call, so the
+/// behaviour can change without touching every call site.
 class DownloadService {
-  static const String _downloadKey = 'mazikty_downloaded_songs';
-  final _progressController = StreamController<Map<String, double>>.broadcast();
-  final Map<String, double> _downloadProgress = {};
+  DownloadService({OfflineStore? store}) : _store = store ?? OfflineStore.instance;
 
-  Stream<Map<String, double>> get progressStream => _progressController.stream;
-  Map<String, double> get currentProgress => Map.unmodifiable(_downloadProgress);
+  final OfflineStore _store;
 
-  static Future<String> getExpectedOfflinePath(String songId) async {
-    final docsDir = await getApplicationDocumentsDirectory();
-    final sanitizedTitle = songId.replaceAll(RegExp(r'[^\w\s]+'), '_');
-    return '${docsDir.path}/mazikty_offline/$sanitizedTitle.mp3';
-  }
+  Stream<Map<String, double>> get progressStream => _store.progressStream;
+  Map<String, double> get currentProgress => _store.currentProgress;
+  int get quotaBytes => _store.quotaBytes;
 
-  /// Locates an existing offline local audio file for a song by ID, path, or title
+  /// Path of a saved copy of [song], or null when there is none.
   static Future<String?> findOfflinePathForSong(Song song) async {
+<<<<<<< HEAD
     try {
       bool isValidAudioFile(String path) {
         final f = File(path);
@@ -66,25 +64,22 @@ class DownloadService {
     } catch (_) {}
 
     return null;
+=======
+    if (song.localFilePath != null &&
+        song.localFilePath!.isNotEmpty &&
+        await _exists(song.localFilePath!)) {
+      return song.localFilePath;
+    }
+    final store = OfflineStore.instance;
+    final indexed = await store.pathFor(song.id);
+    if (indexed != null) return indexed;
+    return store.legacyPathFor(song);
+>>>>>>> 49df329666dad3a210d29c88f7fe34533c6ae250
   }
 
-  Future<Directory> _getDownloadsDirectory() async {
-    final docsDir = await getApplicationDocumentsDirectory();
-    final downloadDir = Directory('${docsDir.path}/mazikty_offline');
-    if (!await downloadDir.exists()) {
-      await downloadDir.create(recursive: true);
-    }
-    return downloadDir;
-  }
-
-  Future<List<Song>> getDownloadedSongs() async {
-    final prefs = await SharedPreferences.getInstance();
-    final jsonString = prefs.getString(_downloadKey);
-    if (jsonString == null || jsonString.isEmpty) {
-      return [];
-    }
-
+  static Future<bool> _exists(String path) async {
     try {
+<<<<<<< HEAD
       final List<dynamic> list = jsonDecode(jsonString);
       final songs = list.map((item) => Song.fromJson(item as Map<String, dynamic>)).toList();
 
@@ -102,81 +97,49 @@ class DownloadService {
     } catch (e) {
       debugPrint('Error parsing downloaded songs: $e');
       return [];
+=======
+      return File(path).existsSync();
+    } catch (_) {
+      return false;
+>>>>>>> 49df329666dad3a210d29c88f7fe34533c6ae250
     }
   }
 
-  Future<bool> isSongDownloaded(String songId) async {
-    final songs = await getDownloadedSongs();
-    return songs.any((s) => s.id == songId);
+  Future<List<Song>> getDownloadedSongs() => _store.songs();
+
+  Future<bool> isSongDownloaded(String songId) => _store.has(songId);
+
+  Future<int> totalBytes() => _store.totalBytes();
+
+  /// Saves a track because the user asked for it. Pinned, so it is never
+  /// evicted to make room for anything else.
+  Future<Song?> downloadSong(Song song, {String source = 'manual'}) async {
+    final saved = await _store.save(song, source: source, pinned: true);
+    if (saved == null) {
+      throw DownloadException(
+        message: 'تعذر حفظ "${song.title}" على الجهاز. تحقق من المساحة والاتصال.',
+      );
+    }
+    return saved;
   }
 
-  Future<Song?> downloadSong(Song song) async {
+  /// Called whenever a track starts playing, so the songs he actually listens to
+  /// are the ones that work without a network later.
+  Future<void> autoSavePlayed(Song song, {String source = 'stream'}) async {
     try {
-      _downloadProgress[song.id] = 0.05;
-      _progressController.add(_downloadProgress);
-
-      final dir = await _getDownloadsDirectory();
-      final sanitizedTitle = song.id.replaceAll(RegExp(r'[^\w\s]+'), '_');
-      final filePath = '${dir.path}/$sanitizedTitle.mp3';
-      final file = File(filePath);
-
-      // Download audio stream using native streamsClient or chunked HTTP
-      final duration = await SongAudioResolver.downloadAudioStreamToFile(
-        song,
-        file,
-        onProgress: (progress) {
-          _downloadProgress[song.id] = progress;
-          _progressController.add(_downloadProgress);
-        },
-      );
-
-      _downloadProgress.remove(song.id);
-      _progressController.add(_downloadProgress);
-
-      final downloadedSong = song.copyWith(
-        isDownloaded: true,
-        localFilePath: filePath,
-        duration: duration.inSeconds > 0 ? duration : song.duration,
-      );
-
-      // Persist in preferences
-      await _saveSongToPrefs(downloadedSong);
-
-      return downloadedSong;
-    } catch (e) {
-      _downloadProgress.remove(song.id);
-      _progressController.add(_downloadProgress);
-      debugPrint('Download error: $e');
-      throw DownloadException(message: 'حدث خطأ أثناء تنزيل "${song.title}": $e');
+      await _store.autoSave(song, source: source);
+    } catch (_) {
+      // Auto-save must never interrupt playback.
     }
   }
 
-  Future<void> _saveSongToPrefs(Song song) async {
-    final prefs = await SharedPreferences.getInstance();
-    final songs = await getDownloadedSongs();
-    songs.removeWhere((s) => s.id == song.id);
-    songs.insert(0, song);
+  Future<void> deleteDownloadedSong(String songId) => _store.delete(songId);
 
-    final jsonList = songs.map((s) => s.toJson()).toList();
-    await prefs.setString(_downloadKey, jsonEncode(jsonList));
-  }
+  Future<void> setPinned(String songId, bool pinned) => _store.setPinned(songId, pinned);
 
-  Future<void> deleteDownloadedSong(String songId) async {
-    final prefs = await SharedPreferences.getInstance();
-    final songs = await getDownloadedSongs();
-    final index = songs.indexWhere((s) => s.id == songId);
+  Future<void> enforceQuota() => _store.enforceQuota();
 
-    if (index >= 0) {
-      final song = songs[index];
-      if (song.localFilePath != null) {
-        final file = File(song.localFilePath!);
-        if (await file.exists()) {
-          await file.delete();
-        }
-      }
-      songs.removeAt(index);
-      final jsonList = songs.map((s) => s.toJson()).toList();
-      await prefs.setString(_downloadKey, jsonEncode(jsonList));
-    }
-  }
+  Future<List<OfflineEntry>> entries() => _store.entries();
+
+  Future<void> touch(String songId) => _store.touch(songId);
 }
