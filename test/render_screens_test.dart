@@ -25,6 +25,8 @@ import 'package:mazikty/presentation/screens/downloads/downloads_screen.dart';
 import 'package:mazikty/presentation/screens/favorites/favorites_screen.dart';
 import 'package:mazikty/presentation/screens/home/home_screen.dart';
 import 'package:mazikty/presentation/screens/library/library_screen.dart';
+import 'package:mazikty/presentation/screens/player/player_view.dart';
+import 'package:mazikty/presentation/providers/audio_player_provider.dart';
 import 'package:mazikty/presentation/screens/search/search_screen.dart';
 import 'package:mazikty/presentation/providers/search_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -229,6 +231,44 @@ void main() {
       find.byType(MaterialApp),
       matchesGoldenFile('renders/search_360x800.png'),
     );
+  });
+
+  testWidgets('player', (tester) async {
+    final song = SampleMusicData.songs.first;
+    final state = PlayerStateData(
+      currentSong: song,
+      isPlaying: true,
+      position: const Duration(seconds: 71),
+      duration: const Duration(minutes: 4, seconds: 12),
+      queue: SampleMusicData.songs.take(6).toList(),
+      currentIndex: 0,
+    );
+    final view = PlayerView(
+      state: state,
+      song: song,
+      isFavorite: true,
+      isDownloaded: false,
+      isVideoMode: false,
+      isLiked: false,
+      isDisliked: false,
+      onClose: () {},
+      onToggleMode: (_) {},
+      onMenu: () {},
+      onLike: () {},
+      onDislike: () {},
+      onComments: () {},
+      onSave: () {},
+      onDownload: () {},
+      onQueue: () {},
+      onShuffle: () {},
+      onPrevious: () {},
+      onPlayPause: () {},
+      onNext: () {},
+      onRepeat: () {},
+      onSeek: (_) {},
+      onDragChanged: (_) {},
+    );
+    await shot(tester, 'player', view);
   });
 
   testWidgets('overflow check at 360x800 and 1.3x text scale', (tester) async {
