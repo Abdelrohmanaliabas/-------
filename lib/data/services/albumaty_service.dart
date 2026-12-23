@@ -129,7 +129,7 @@ class AlbumatyService {
         final searchUrl = Uri.parse('https://www.albumaty.com/search.php?q=${Uri.encodeComponent(normArtist)}');
         final searchRes = await http.get(searchUrl, headers: {
           'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-        }).timeout(const Duration(seconds: 4));
+        }).timeout(const Duration(seconds: 2));
 
         if (searchRes.statusCode == 200) {
           final singerMatch = RegExp(r'<li[^>]*><i class="fas fa-microphone"></i>\s*<a href="https://(?:www\.)?albumaty\.com/singer/(\d+)\.html">').firstMatch(searchRes.body) ??
@@ -148,7 +148,7 @@ class AlbumatyService {
         final songSearchUrl = Uri.parse('https://www.albumaty.com/search.php?q=${Uri.encodeComponent(normTitle)}');
         final songSearchRes = await http.get(songSearchUrl, headers: {
           'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-        }).timeout(const Duration(seconds: 4));
+        }).timeout(const Duration(seconds: 2));
 
         if (songSearchRes.statusCode == 200) {
           final songMatch = RegExp(r'<li[^>]*><i class="fas fa-music"></i>\s*<a href="https://(?:www\.)?albumaty\.com/song/(\d+)\.html">').firstMatch(songSearchRes.body) ??
@@ -168,7 +168,7 @@ class AlbumatyService {
       final singerUrl = Uri.parse('https://www.albumaty.com/singer/$singerId.html');
       final res = await http.get(singerUrl, headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-      }).timeout(const Duration(seconds: 4));
+      }).timeout(const Duration(seconds: 2));
 
       if (res.statusCode != 200) return null;
 
@@ -207,7 +207,7 @@ class AlbumatyService {
       final songPageUrl = Uri.parse('https://www.albumaty.com/song/$songId.html');
       final songPageRes = await http.get(songPageUrl, headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-      }).timeout(const Duration(seconds: 4));
+      }).timeout(const Duration(seconds: 2));
 
       if (songPageRes.statusCode != 200) return null;
 

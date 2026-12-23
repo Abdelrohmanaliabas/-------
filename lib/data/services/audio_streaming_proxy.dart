@@ -5,6 +5,7 @@ import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 import 'package:youtube_explode_dart/youtube_explode_dart.dart';
 import '../../domain/models/song.dart';
+import 'audio_url_guard.dart';
 import 'download_service.dart';
 import 'song_audio_resolver.dart';
 
@@ -29,6 +30,15 @@ class AudioStreamingProxy {
 
   // Active caching tasks: videoId → Future<File?>
   static final Map<String, Future<File?>> _activeCachingTasks = {};
+
+  // Manifests being fetched: videoId → Future<AudioOnlyStreamInfo?>. Two callers
+  // asking for the same video share one fetch instead of paying for two.
+  static final Map<String, Future<AudioOnlyStreamInfo?>> _manifestFetches = {};
+
+  /// A manifest is a small JSON document that normally arrives in well under a
+  /// second. Fifteen seconds was long enough to hide a dead video and stall the
+  /// player twice over in his log; four seconds is several round trips' worth.
+  static const Duration manifestDeadline = Duration(milliseconds: 4000);
 
   static Directory? _cacheDir;
 
@@ -87,10 +97,56 @@ class AudioStreamingProxy {
   /// True when a stream URL is actually usable. A player response for an
   /// unavailable video yields an empty url, and handing that to Uri.parse deep
   /// inside the proxy is how "No host specified in URI" used to appear.
-  static bool _isUsableStreamUrl(String url) {
-    if (url.isEmpty) return false;
-    final uri = Uri.tryParse(url);
-    return uri != null && uri.host.isNotEmpty;
+  static bool _isUsableStreamUrl(String url) => AudioUrlGuard.isPlayable(url);
+
+  /// One manifest fetch per video, shared by everyone who wants it.
+  static Future<AudioOnlyStreamInfo?> _manifestFor(String videoId) {
+    final cached = _streamInfoCache[videoId];
+    if (cached != null) {
+      if (_isUsableStreamUrl(cached.url.toString())) return Future.value(cached);
+      // A cached entry whose URL is empty would throw from inside the HTTP
+      // client the moment it is used. Drop it and look again.
+      _streamInfoCache.remove(videoId);
+    }
+    final inFlight = _manifestFetches[videoId];
+    if (inFlight != null) return inFlight;
+    final fetch = _fetchManifest(videoId);
+    _manifestFetches[videoId] = fetch;
+    return fetch.whenComplete(() => _manifestFetches.remove(videoId));
+  }
+
+  static Future<AudioOnlyStreamInfo?> _fetchManifest(String videoId) async {
+    try {
+      final manifest = await _ytClient.videos.streamsClient
+          .getManifest(videoId, requireWatchPage: false)
+          .timeout(manifestDeadline);
+
+      final audioStreams = manifest.audioOnly;
+      if (audioStreams.isEmpty) {
+        debugPrint('⚠️ No audio streams found for $videoId');
+        return null;
+      }
+
+      final mp4Streams = audioStreams
+          .where((s) => s.container.name.toLowerCase() == 'mp4')
+          .toList();
+      final chosen = mp4Streams.isNotEmpty
+          ? mp4Streams.withHighestBitrate()
+          : audioStreams.withHighestBitrate();
+      if (!_isUsableStreamUrl(chosen.url.toString())) {
+        debugPrint('Stream for $videoId has no usable URL (video unavailable or age-gated)');
+        return null;
+      }
+      _streamInfoCache[videoId] = chosen;
+      return chosen;
+    } on TimeoutException {
+      debugPrint('⏱ Manifest for $videoId did not arrive within '
+          '${manifestDeadline.inMilliseconds}ms');
+      return null;
+    } catch (e) {
+      debugPrint('❌ Manifest fetch failed for $videoId: $e');
+      return null;
+    }
   }
 
   /// Pre-fetches and caches the best audio stream info for a video.
@@ -102,32 +158,8 @@ class AudioStreamingProxy {
         return true;
       }
 
-      AudioOnlyStreamInfo? bestStream = _streamInfoCache[videoId];
-      if (bestStream == null) {
-        debugPrint('🔄 Pre-loading stream manifest for $videoId…');
-        final manifest = await _ytClient.videos.streamsClient
-            .getManifest(videoId, requireWatchPage: false)
-            .timeout(const Duration(seconds: 15));
-
-        final audioStreams = manifest.audioOnly;
-        if (audioStreams.isEmpty) {
-          debugPrint('⚠️ No audio streams found for $videoId');
-          return false;
-        }
-
-        final mp4Streams = audioStreams
-            .where((s) => s.container.name.toLowerCase() == 'mp4')
-            .toList();
-        final chosen = mp4Streams.isNotEmpty
-            ? mp4Streams.withHighestBitrate()
-            : audioStreams.withHighestBitrate();
-        if (!_isUsableStreamUrl(chosen.url.toString())) {
-          debugPrint('Stream for $videoId has no usable URL (video unavailable or age-gated)');
-          return false;
-        }
-        bestStream = chosen;
-        _streamInfoCache[videoId] = bestStream;
-      }
+      final bestStream = await _manifestFor(videoId);
+      if (bestStream == null) return false;
 
       // Start pre-caching audio bytes immediately in background
       unawaited(_ensureCached(videoId, bestStream));
@@ -206,8 +238,7 @@ class AudioStreamingProxy {
           return;
         }
 
-        if (resolved.url.isNotEmpty &&
-            (resolved.url.startsWith('http://') || resolved.url.startsWith('https://'))) {
+        if (_isUsableStreamUrl(resolved.url)) {
           await _pipeRemoteUrl(req, resolved.url);
           return;
         }
@@ -289,6 +320,12 @@ class AudioStreamingProxy {
       }
 
       final tmpFile = File('${cacheDir.path}/$videoId.tmp');
+      if (!_isUsableStreamUrl(bestStream.url.toString())) {
+        debugPrint('Refusing to cache $videoId: the stream URL has no host');
+        completer.complete(null);
+        _activeCachingTasks.remove(videoId);
+        return;
+      }
       try {
         final stream = _ytClient.videos.streamsClient.get(bestStream);
         final sink = tmpFile.openWrite();
@@ -397,39 +434,13 @@ class AudioStreamingProxy {
       return;
     }
 
-    // 2. Resolve best stream
-    AudioOnlyStreamInfo? bestStream = _streamInfoCache[videoId];
+    // 2. Resolve best stream (shared with any preload already in flight)
+    final bestStream = await _manifestFor(videoId);
     if (bestStream == null) {
-      try {
-        final manifest = await _ytClient.videos.streamsClient
-            .getManifest(videoId, requireWatchPage: false)
-            .timeout(const Duration(seconds: 15));
-        final audioStreams = manifest.audioOnly;
-        if (audioStreams.isEmpty) {
-          req.response.statusCode = HttpStatus.notFound;
-          await req.response.close();
-          return;
-        }
-        final mp4Streams = audioStreams
-            .where((s) => s.container.name.toLowerCase() == 'mp4')
-            .toList();
-        final chosen = mp4Streams.isNotEmpty
-            ? mp4Streams.withHighestBitrate()
-            : audioStreams.withHighestBitrate();
-        if (!_isUsableStreamUrl(chosen.url.toString())) {
-          debugPrint('Stream for $videoId has no usable URL; refusing to serve it');
-          req.response.statusCode = HttpStatus.badGateway;
-          await req.response.close();
-          return;
-        }
-        bestStream = chosen;
-        _streamInfoCache[videoId] = bestStream;
-      } catch (e) {
-        debugPrint('Stream manifest fetch error for $videoId: $e');
-        req.response.statusCode = HttpStatus.badGateway;
-        await req.response.close();
-        return;
-      }
+      debugPrint('Stream for $videoId has no usable URL; refusing to serve it');
+      req.response.statusCode = HttpStatus.badGateway;
+      await req.response.close();
+      return;
     }
 
     if (isHead) {
@@ -461,7 +472,7 @@ class AudioStreamingProxy {
     // so seeking can be served locally with 100% reliability and zero 403 errors!
     debugPrint('⏳ Seeking to byte $start for $videoId, awaiting stream cache…');
     File? cached = await (_activeCachingTasks[videoId] ?? _ensureCached(videoId, bestStream))
-        .timeout(const Duration(seconds: 8), onTimeout: () => null);
+        .timeout(const Duration(seconds: 5), onTimeout: () => null);
 
     if (cached != null && await cached.exists() && await cached.length() > 50000) {
       await _serveLocalFile(req, cached);
@@ -537,5 +548,6 @@ class AudioStreamingProxy {
     _streamInfoCache.clear();
     _songsRegistry.clear();
     _activeCachingTasks.clear();
+    _manifestFetches.clear();
   }
 }

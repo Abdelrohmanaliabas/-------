@@ -8,6 +8,7 @@ import '../../core/utils/app_exceptions.dart';
 import '../../domain/models/song.dart';
 import '../mock/sample_music_data.dart';
 import 'audio_streaming_proxy.dart';
+import 'audio_url_guard.dart';
 import 'download_service.dart';
 import 'media_item_factory.dart';
 import 'playback_attempt_tracker.dart';
@@ -15,6 +16,7 @@ import 'notification_permission.dart';
 import 'offline_store.dart';
 import 'listening_history_service.dart';
 import 'mood_engine.dart';
+import 'playback_source_policy.dart';
 import 'song_audio_resolver.dart';
 
 class AudioPlayerService {
@@ -165,6 +167,10 @@ class AudioPlayerService {
     });
   }
 
+  /// The video id the current attempt is going through the proxy with, so a
+  /// failure can be charged to that id rather than to nothing.
+  String? _lastProxiedVideoId;
+
   Future<AudioSource> _createAudioSource(Song song, {bool isFallback = false}) async {
     if (!_attempts.canAttempt(song.id)) {
       final message = 'تعذر تشغيل "${song.title}" بعد عدة محاولات. '
@@ -173,6 +179,8 @@ class AudioPlayerService {
       _errorController.add(message);
       throw AudioPlayerException(message: message);
     }
+    _lastProxiedVideoId = null;
+
     // 1. Check if song has an existing offline file on device (skip if this is a fallback attempt)
     if (!isFallback) {
       final offlinePath = await DownloadService.findOfflinePathForSong(song);
@@ -193,14 +201,16 @@ class AudioPlayerService {
       SongAudioResolver.clearCache(song);
     }
 
-    // 2. Resolve audio info (videoId, url, duration) via YouTube
+    // 2. Resolve audio: every source races, first playable result wins.
+    final excluded = _attempts.failedVideoIds(song.id);
     final resolvedAudio = await SongAudioResolver.resolveAudio(
       song,
       forceFresh: isFallback,
       isFallback: isFallback,
+      excludedVideoIds: excluded,
     );
     final enrichedSong = song.copyWith(
-      audioUrl: resolvedAudio.url,
+      audioUrl: resolvedAudio.url.isNotEmpty ? resolvedAudio.url : song.audioUrl,
       duration: (resolvedAudio.duration != null && resolvedAudio.duration!.inSeconds > 0)
           ? resolvedAudio.duration!
           : song.duration,
@@ -219,95 +229,50 @@ class AudioPlayerService {
       }
     }
 
-    // 3. Direct Full Stream / CDN (Albumaty full MP3, SoundCloud, direct full URLs)
-    // Plays instantly without proxy, without YouTube, and without 403 Forbidden!
-    if (resolvedAudio.url.isNotEmpty &&
-        (resolvedAudio.source == 'albumaty' ||
-            resolvedAudio.source == 'soundcloud_full' ||
-            resolvedAudio.source == 'direct_full' ||
-            resolvedAudio.source == 'direct_cdn' ||
-            resolvedAudio.source == 'direct_url' ||
-            resolvedAudio.videoId == null)) {
-      debugPrint('▶️ Playing direct full stream URL for "${song.title}": ${resolvedAudio.url}');
+    // 3. A URL the player can open as-is always wins. The proxy is the last
+    //    resort, not the default: it costs a manifest round trip and it is
+    //    where his log spent thirty seconds before playing the direct MP3 that
+    //    was available all along.
+    final PlaybackSourceChoice choice;
+    try {
+      choice = PlaybackSourcePolicy.choose(
+        resolvedAudio,
+        songId: song.id,
+        excludedVideoIds: excluded,
+      );
+    } on StateError catch (e) {
+      final message = 'تعذر تشغيل "${song.title}". '
+          'لم يجد التطبيق نسخة صوتية قابلة للتشغيل.';
+      debugPrint('$message ($e)');
+      _errorController.add(message);
+      throw AudioPlayerException(message: message);
+    }
+
+    if (choice.isDirect) {
+      final url = AudioUrlGuard.requirePlayable(
+        choice.directUrl,
+        origin: resolvedAudio.source,
+      );
+      debugPrint('▶️ Direct stream for "${song.title}" from '
+          '${resolvedAudio.source} (${AudioUrlGuard.describe(url)})');
       return AudioSource.uri(
-        Uri.parse(resolvedAudio.url),
+        Uri.parse(url),
         tag: _buildMediaItem(enrichedSong),
       );
     }
 
-    // 4. Determine the YouTube video ID to route through local proxy.
-    //    Priority: videoId from resolver → yt_ song id prefix → direct url fallback
-    String? ytVideoIdStr;
-    if (resolvedAudio.videoId != null) {
-      ytVideoIdStr = resolvedAudio.videoId!.value;
-    } else if (song.id.startsWith('yt_')) {
-      ytVideoIdStr = song.id.substring(3);
-    }
-
-    String playbackUrl;
-    if (ytVideoIdStr != null && ytVideoIdStr.isNotEmpty) {
-      // Start proxy server if not already running
-      await AudioStreamingProxy.ensureStarted();
-
-      // PRE-LOAD the stream manifest into the proxy cache BEFORE ExoPlayer connects.
-      bool preloaded = await AudioStreamingProxy.preloadStream(ytVideoIdStr);
-      if (!preloaded) {
-        _attempts.recordFailure(song.id, videoId: ytVideoIdStr);
-        debugPrint('Preload failed for "$ytVideoIdStr" on "${song.title}" '
-            '(${_attempts.attemptsFor(song.id)}/${_attempts.maxAttempts} attempts used)');
-      }
-      if (!preloaded && !isFallback) {
-        debugPrint('⚠️ Preload failed for $ytVideoIdStr; attempting fresh fallback search for "${song.title}"…');
-        try {
-          final fallbackAudio = await SongAudioResolver.resolveAudio(
-            song,
-            forceFresh: true,
-            isFallback: true,
-          );
-          if (fallbackAudio.url.isNotEmpty &&
-              (fallbackAudio.source == 'soundcloud_full' ||
-                  fallbackAudio.source == 'direct_full' ||
-                  fallbackAudio.source == 'direct_cdn' ||
-                  fallbackAudio.source == 'itunes_cdn')) {
-            return AudioSource.uri(
-              Uri.parse(fallbackAudio.url),
-              tag: _buildMediaItem(enrichedSong),
-            );
-          }
-          if (fallbackAudio.videoId != null) {
-            final candidate = fallbackAudio.videoId!.value;
-            if (_attempts.hasFailed(song.id, candidate)) {
-              // A fresh search that hands back the id we just rejected is not a
-              // fallback, it is the same failure again.
-              debugPrint('Fallback search returned the unavailable id $candidate; ignoring it.');
-            } else {
-              ytVideoIdStr = candidate;
-              preloaded = await AudioStreamingProxy.preloadStream(ytVideoIdStr);
-              if (!preloaded) {
-                _attempts.recordFailure(song.id, videoId: ytVideoIdStr);
-              }
-            }
-          }
-        } catch (e) {
-          debugPrint('Fallback search error: $e');
-        }
-      }
-
-      if (ytVideoIdStr != null && ytVideoIdStr.isNotEmpty) {
-        playbackUrl = AudioStreamingProxy.getStreamUrl(ytVideoIdStr);
-        debugPrint('🔀 Routing "${song.title}" via local streaming proxy (videoId: $ytVideoIdStr)');
-      } else if (song.audioUrl.isNotEmpty &&
-          (song.audioUrl.startsWith('http://') || song.audioUrl.startsWith('https://'))) {
-        playbackUrl = song.audioUrl;
-        debugPrint('▶️ Direct fallback to song.audioUrl for "${song.title}": $playbackUrl');
-      } else {
-        throw Exception('تعذّر تحميل بيانات البث لـ "${song.title}"');
-      }
-    } else {
-      playbackUrl = resolvedAudio.url;
-      debugPrint('▶️ Playing direct URL for "${song.title}": $playbackUrl');
-    }
-
+    final videoId = choice.videoId!;
+    await AudioStreamingProxy.ensureStarted();
+    _lastProxiedVideoId = videoId;
+    // Warm the manifest and the byte cache in the background. Waiting for this
+    // before handing the URL over added a whole manifest round trip to silence;
+    // the proxy fetches the same manifest itself if the player gets there first.
+    unawaited(AudioStreamingProxy.preloadStream(videoId));
+    final playbackUrl = AudioUrlGuard.requirePlayable(
+      AudioStreamingProxy.getStreamUrl(videoId),
+      origin: 'local streaming proxy',
+    );
+    debugPrint('🔀 "${song.title}" via local streaming proxy (videoId: $videoId)');
     return AudioSource.uri(
       Uri.parse(playbackUrl),
       tag: _buildMediaItem(enrichedSong),
@@ -361,6 +326,10 @@ class AudioPlayerService {
         return;
       }
       debugPrint('Playback error for "${song.title}": $e — attempting fallback resolve…');
+      // One failed attempt, charged to the id it was using. This is what keeps
+      // an unavailable video from looping: the id is remembered and the budget
+      // runs out.
+      _attempts.recordFailure(song.id, videoId: _lastProxiedVideoId);
       // If an offline file was corrupted, delete it so playback can stream online
       final offlinePath = await DownloadService.findOfflinePathForSong(song);
       if (offlinePath != null) {

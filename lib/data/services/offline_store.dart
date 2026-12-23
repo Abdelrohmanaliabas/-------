@@ -9,6 +9,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../core/utils/arabic_text.dart';
 import 'audio_file_validator.dart';
+import 'audio_url_guard.dart';
 import '../../domain/models/song.dart';
 import 'song_audio_resolver.dart';
 
@@ -338,7 +339,7 @@ class OfflineStore {
   /// Best effort: a cover that fails to download must never fail the save.
   Future<String?> _cacheArtwork(Song song, Directory dir) async {
     final url = song.artworkUrl.trim();
-    if (!url.startsWith('http')) return null;
+    if (!AudioUrlGuard.isPlayable(url)) return null;
     final target = File('${dir.path}/art/${ArabicText.slug(song.id)}.jpg');
     try {
       if (await target.exists() && await target.length() > 1024) return target.path;

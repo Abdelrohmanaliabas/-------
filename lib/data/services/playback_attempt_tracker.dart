@@ -17,6 +17,11 @@ class PlaybackAttemptTracker {
 
   bool canAttempt(String songId) => attemptsFor(songId) < maxAttempts;
 
+  /// Ids this track has already failed on. The resolver uses it to refuse a
+  /// candidate before it can waste another attempt.
+  Set<String> failedVideoIds(String songId) =>
+      Set<String>.unmodifiable(_failedVideoIds[songId] ?? const <String>{});
+
   bool hasFailed(String songId, String? videoId) {
     if (videoId == null || videoId.isEmpty) return false;
     return _failedVideoIds[songId]?.contains(videoId) ?? false;

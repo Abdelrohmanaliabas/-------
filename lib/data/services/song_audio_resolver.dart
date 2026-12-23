@@ -7,21 +7,11 @@ import 'package:youtube_explode_dart/youtube_explode_dart.dart';
 import '../../domain/models/song.dart';
 import 'albumaty_service.dart';
 import 'audio_file_validator.dart';
+import 'audio_resolution_race.dart';
+import 'audio_url_guard.dart';
+import 'resolved_audio_info.dart';
 
-/// Information regarding the resolved audio stream.
-class ResolvedAudioInfo {
-  final String url;
-  final Duration? duration;
-  final String source;
-  final VideoId? videoId;
-
-  const ResolvedAudioInfo({
-    required this.url,
-    this.duration,
-    required this.source,
-    this.videoId,
-  });
-}
+export 'resolved_audio_info.dart';
 
 class _CachedStream {
   final String url;
@@ -44,14 +34,19 @@ class _CachedStream {
   }
 }
 
-/// Resolves audio streams using a multi-tiered ultra-fast approach:
-/// 1. Local disk file
-/// 2. Memory cache
-/// 3. Curated hits verified YouTube ID map (0ms instant lookup)
-/// 4. Direct yt_ ID prefix
-/// 5. YouTube InnerTube API search (~800ms JSON response, no scraping)
-/// 6. youtube_explode_dart search fallback
-/// 7. Direct song.audioUrl stream fallback (Deezer/iTunes/etc.)
+/// Resolves audio streams.
+///
+/// The cheap, synchronous answers come first: a local file, a direct full URL
+/// the catalogue already gave us, a memory cache hit, a `yt_` id. Everything
+/// else is a race, because the sources are independent and the app used to pay
+/// for all of them in series.
+///
+/// Measured against his log, one track spent roughly 40 seconds before any
+/// audio came out: Albumaty timed out after 4s, SoundCloud after 4s, an
+/// InnerTube preload after 15s, then the proxy burned two more 15s manifests
+/// before the direct MP3 that had been available at the start was played. The
+/// race below starts all of them together and takes the first result that can
+/// actually be played.
 class SongAudioResolver {
   SongAudioResolver._();
 
@@ -60,6 +55,26 @@ class SongAudioResolver {
 
   static final Map<String, _CachedStream> _cache = {};
 
+  // Deadlines. Each is a few times a healthy round trip, so a working source
+  // never hits it and a dead one stops holding up the track.
+
+  /// Albumaty answers in two page fetches (singer page, then song page).
+  static const Duration albumatyDeadline = Duration(milliseconds: 2500);
+
+  /// SoundCloud is a search plus a transcoding lookup; the client id is cached.
+  static const Duration soundCloudDeadline = Duration(milliseconds: 2500);
+
+  /// InnerTube is one JSON POST.
+  static const Duration innerTubeDeadline = Duration(milliseconds: 2000);
+
+  /// youtube_explode search, the last-resort id finder.
+  static const Duration youtubeSearchDeadline = Duration(milliseconds: 2500);
+
+  /// How long a video id waits for a direct URL to beat it.
+  static const Duration directUrlGrace = AudioResolutionRace.defaultDirectGrace;
+
+  /// No track waits longer than this for any source to answer.
+  static const Duration raceHardDeadline = AudioResolutionRace.defaultHardDeadline;
 
 
   /// Clear cached stream for a song (e.g. after a playback failure)
@@ -92,11 +107,29 @@ class SongAudioResolver {
     return cleaned.isNotEmpty ? cleaned : text.trim();
   }
 
+  /// True for an HLS playlist, which lists segments instead of being audio.
+  static bool _isHlsPlaylist(String url) =>
+      url.contains('.m3u8') || url.contains('application/vnd.apple.mpegurl');
+
+  /// True when [url] is a network URL that could be the full track: playable,
+  /// and not one of the preview hosts the catalogue likes to hand out.
+  static bool _isFullAudioUrl(String url) {
+    if (!AudioUrlGuard.isPlayable(url)) return false;
+    return !url.contains('itunes-assets') &&
+        !url.contains('apple.com') &&
+        !url.contains('dzcdn.net') &&
+        !url.contains('preview');
+  }
+
   /// Resolves the full audio URL and duration for any song.
+  ///
+  /// [excludedVideoIds] are ids this track has already failed on; a lane that
+  /// hands one back is ignored so the race keeps looking.
   static Future<ResolvedAudioInfo> resolveAudio(
     Song song, {
     bool forceFresh = false,
     bool isFallback = false,
+    Set<String> excludedVideoIds = const <String>{},
   }) async {
     // 1. Local file – highest priority, zero latency
     if (song.localFilePath != null &&
@@ -113,12 +146,7 @@ class SongAudioResolver {
     }
 
     // 2. Direct full audio URL (if already a full audio stream, e.g. SoundCloud, self-hosted, etc.)
-    if (song.audioUrl.isNotEmpty &&
-        (song.audioUrl.startsWith('http://') || song.audioUrl.startsWith('https://')) &&
-        !song.audioUrl.contains('itunes-assets') &&
-        !song.audioUrl.contains('apple.com') &&
-        !song.audioUrl.contains('dzcdn.net') &&
-        !song.audioUrl.contains('preview')) {
+    if (song.audioUrl.isNotEmpty && _isFullAudioUrl(song.audioUrl)) {
       debugPrint('⚡ Instant full direct stream for "${song.title}": ${song.audioUrl}');
       return ResolvedAudioInfo(
         url: song.audioUrl,
@@ -172,91 +200,74 @@ class SongAudioResolver {
       }
     }
 
-    // 4.5. Fast direct full MP3 stream via Albumaty (~500ms, direct crystal-clear MP3, 0 buffering, 0 proxy)
-    try {
-      final albumatyUrl = await AlbumatyService.resolveSongMp3(cleanTitle, cleanArtist);
-      if (albumatyUrl != null && albumatyUrl.isNotEmpty) {
-        final result = ResolvedAudioInfo(
-          url: albumatyUrl,
-          duration: song.duration,
-          source: 'albumaty',
-        );
-        _cache[cacheKey] = _CachedStream(
-          url: albumatyUrl,
-          duration: song.duration,
-          cachedAt: DateTime.now(),
-          source: 'albumaty',
-        );
-        debugPrint('🎧 Direct Albumaty full MP3 resolved for "${song.title}": $albumatyUrl');
-        return result;
-      }
-    } catch (e) {
-      debugPrint('Albumaty resolution error: $e');
-    }
-
-    // 5. Resolve FULL progressive MP3 via SoundCloud (direct HTTPS CDN, skips proxy)
-    final scInfo = await _resolveSoundCloudTrack(cleanTitle, cleanArtist);
-    if (scInfo != null) {
-      _cache[cacheKey] = _CachedStream(
-        url: scInfo.url,
-        duration: scInfo.duration ?? song.duration,
-        cachedAt: DateTime.now(),
-        source: 'soundcloud_full',
-      );
-      debugPrint('☁️ SoundCloud FULL song resolved for "${song.title}": ${scInfo.url}');
-      return scInfo;
-    }
-
-    // 6. Fast InnerTube JSON Search (~300-600ms, real-time dynamic search with zero dead IDs)
+    // 5. Race every source at once.
+    //
+    // A lane that returns a playable URL wins outright; a lane that only found
+    // a video id holds it and waits [directUrlGrace] for a direct URL to beat
+    // it, because the video id still needs the proxy. Losing lanes are ignored:
+    // they neither cache nor report.
     final query = cleanArtist.isNotEmpty ? '$cleanTitle $cleanArtist' : cleanTitle;
-    final innerTubeVideoId = await _searchYouTubeInnerTube(query);
-    if (innerTubeVideoId != null && innerTubeVideoId.isNotEmpty) {
-      try {
-        final videoId = VideoId(innerTubeVideoId);
-        final result = ResolvedAudioInfo(
-          url: '',
-          duration: song.duration,
-          source: 'innertube',
-          videoId: videoId,
-        );
-        _cache[cacheKey] = _CachedStream(
-          url: '',
-          duration: song.duration,
-          cachedAt: DateTime.now(),
-          source: 'innertube',
-          videoId: videoId,
-        );
-        debugPrint('🚀 InnerTube resolved "$cleanTitle" → $innerTubeVideoId');
-        return result;
-      } catch (_) {}
-    }
+    final race = AudioResolutionRace(
+      directGrace: directUrlGrace,
+      hardDeadline: raceHardDeadline,
+      excludedVideoIds: excludedVideoIds,
+    );
+    final winner = await race.run(<AudioResolutionLane>[
+      AudioResolutionLane(
+        label: 'albumaty',
+        prefersDirect: true,
+        deadline: albumatyDeadline,
+        run: () async {
+          final mp3 = await AlbumatyService.resolveSongMp3(cleanTitle, cleanArtist);
+          if (mp3 == null || !AudioUrlGuard.isPlayable(mp3)) return null;
+          return ResolvedAudioInfo(
+            url: mp3,
+            duration: song.duration,
+            source: 'albumaty',
+          );
+        },
+      ),
+      AudioResolutionLane(
+        label: 'soundcloud',
+        prefersDirect: true,
+        deadline: soundCloudDeadline,
+        run: () => _resolveSoundCloudTrack(cleanTitle, cleanArtist),
+      ),
+      AudioResolutionLane(
+        label: 'innertube',
+        prefersDirect: false,
+        deadline: innerTubeDeadline,
+        run: () async {
+          final videoIdStr = await _searchYouTubeInnerTube(query);
+          if (videoIdStr == null || videoIdStr.isEmpty) return null;
+          return ResolvedAudioInfo(
+            url: '',
+            duration: song.duration,
+            source: 'innertube',
+            videoId: VideoId(videoIdStr),
+          );
+        },
+      ),
+      AudioResolutionLane(
+        label: 'youtube_search',
+        prefersDirect: false,
+        deadline: youtubeSearchDeadline,
+        run: () => _resolveFromYouTube(cleanTitle, cleanArtist, song.duration),
+      ),
+    ]);
 
-    // 6. youtube_explode_dart search fallback (with fast timeout)
-    final ytResult = await _resolveFromYouTube(cleanTitle, cleanArtist, song.duration);
-    if (ytResult != null) {
+    if (winner != null) {
+      debugPrint('🏁 "${song.title}" resolved by ${race.winnerLabel ?? winner.source} '
+          '(${winner.url.isNotEmpty ? AudioUrlGuard.describe(winner.url) : 'video ${winner.videoId?.value}'})'
+          '${race.timedOut.isEmpty ? '' : ', gave up on ${race.timedOut.join(', ')}'}');
       _cache[cacheKey] = _CachedStream(
-        url: ytResult.url,
-        duration: ytResult.duration,
+        url: winner.url,
+        duration: winner.duration ?? song.duration,
         cachedAt: DateTime.now(),
-        source: 'youtube',
-        videoId: ytResult.videoId,
+        source: winner.source,
+        videoId: winner.videoId,
       );
-      return ytResult;
-    }
-
-    // 7. Direct audioUrl fallback (Only full audio streams, NEVER 30-second previews)
-    if (song.audioUrl.isNotEmpty &&
-        (song.audioUrl.startsWith('http://') || song.audioUrl.startsWith('https://')) &&
-        !song.audioUrl.contains('itunes-assets') &&
-        !song.audioUrl.contains('apple.com') &&
-        !song.audioUrl.contains('dzcdn.net') &&
-        !song.audioUrl.contains('preview')) {
-      debugPrint('🎵 Falling back to direct full audio URL for "${song.title}": ${song.audioUrl}');
-      return ResolvedAudioInfo(
-        url: song.audioUrl,
-        duration: song.duration,
-        source: 'direct_url',
-      );
+      return winner;
     }
 
     // No audio found
@@ -275,20 +286,23 @@ class SongAudioResolver {
   static String _soundCloudClientId = '3GKD969NJWD1eB6gvQJN0GnueYbcWszv';
   static DateTime? _scClientTime;
 
+  /// The client id lives inside one of several script bundles on the SoundCloud
+  /// home page. Fetching them one after another put up to four round trips in
+  /// front of the first note, so they go out together and the first bundle that
+  /// carries an id wins. The result is kept for twelve hours.
   static Future<String> _getSoundCloudClientId() async {
     if (_scClientTime != null && DateTime.now().difference(_scClientTime!).inHours < 12) {
       return _soundCloudClientId;
     }
     try {
-      final res = await http.get(Uri.parse('https://soundcloud.com')).timeout(const Duration(seconds: 3));
+      final res = await http.get(Uri.parse('https://soundcloud.com')).timeout(const Duration(seconds: 2));
       if (res.statusCode == 200) {
         final scripts = RegExp(r'src="(https://a-v2\.sndcdn\.com/assets/[^"]+\.js)"').allMatches(res.body);
-        for (final m in scripts.toList().reversed.take(4)) {
-          final jsRes = await http.get(Uri.parse(m.group(1)!)).timeout(const Duration(seconds: 3));
-          final idMatch = RegExp(r'client_id:"([a-zA-Z0-9]{32})"').firstMatch(jsRes.body) ??
-              RegExp(r'client_id=([a-zA-Z0-9]{32})').firstMatch(jsRes.body);
-          if (idMatch != null) {
-            _soundCloudClientId = idMatch.group(1)!;
+        final urls = scripts.map((m) => m.group(1)!).toList().reversed.take(4).toList();
+        final ids = await Future.wait(urls.map(_clientIdFromScript));
+        for (final id in ids) {
+          if (id != null && id.isNotEmpty) {
+            _soundCloudClientId = id;
             _scClientTime = DateTime.now();
             return _soundCloudClientId;
           }
@@ -296,6 +310,17 @@ class SongAudioResolver {
       }
     } catch (_) {}
     return _soundCloudClientId;
+  }
+
+  static Future<String?> _clientIdFromScript(String url) async {
+    try {
+      final res = await http.get(Uri.parse(url)).timeout(const Duration(seconds: 2));
+      final match = RegExp(r'client_id:"([a-zA-Z0-9]{32})"').firstMatch(res.body) ??
+          RegExp(r'client_id=([a-zA-Z0-9]{32})').firstMatch(res.body);
+      return match?.group(1);
+    } catch (_) {
+      return null;
+    }
   }
 
   static Future<ResolvedAudioInfo?> _resolveSoundCloudTrack(String title, String artist) async {
@@ -334,17 +359,19 @@ class SongAudioResolver {
           if (selected == null) continue;
 
           final streamUrlEndpoint = selected['url'] as String?;
-          if (streamUrlEndpoint == null) continue;
+          // An empty endpoint here used to become "?client_id=..." and throw
+          // "No host specified in URI" from deep inside the HTTP client.
+          if (!AudioUrlGuard.isPlayable(streamUrlEndpoint)) continue;
 
           final streamRes = await http
               .get(Uri.parse('$streamUrlEndpoint?client_id=$clientId'))
-              .timeout(const Duration(seconds: 3));
+              .timeout(const Duration(seconds: 2));
           if (streamRes.statusCode == 200) {
             final streamData = jsonDecode(streamRes.body);
             final streamUrl = streamData['url'] as String?;
-            if (streamUrl != null && streamUrl.isNotEmpty) {
+            if (AudioUrlGuard.isPlayable(streamUrl)) {
               return ResolvedAudioInfo(
-                url: streamUrl,
+                url: streamUrl!,
                 duration: duration,
                 source: 'soundcloud_full',
               );
@@ -352,8 +379,9 @@ class SongAudioResolver {
           }
         }
       }
-    } catch (e) {
-      debugPrint('SoundCloud resolve error for "$title": $e');
+    } catch (_) {
+      // Silent on purpose: this lane is one of several running at once, and a
+      // lane that loses the race must not report its failure as if it mattered.
     }
     return null;
   }
@@ -363,6 +391,18 @@ class SongAudioResolver {
   // YouTube InnerTube API Search (~800ms)
   // ---------------------------------------------------------------------------
   static Future<String?> _searchYouTubeInnerTube(String query) async {
+    final ids = await _searchYouTubeInnerTubeCandidates(query, limit: 1);
+    return ids.isEmpty ? null : ids.first;
+  }
+
+  /// The first few results for [query]. The download path wants more than one:
+  /// a search can lead with a video that is unavailable from this device, and
+  /// the next result is often the same song.
+  static Future<List<String>> _searchYouTubeInnerTubeCandidates(
+    String query, {
+    int limit = 3,
+  }) async {
+    final ids = <String>[];
     try {
       final uri = Uri.parse('https://www.youtube.com/youtubei/v1/search');
       final payload = {
@@ -381,7 +421,7 @@ class SongAudioResolver {
         uri,
         headers: {'Content-Type': 'application/json'},
         body: jsonEncode(payload),
-      ).timeout(const Duration(seconds: 4));
+      ).timeout(const Duration(seconds: 3));
 
       if (res.statusCode == 200) {
         final json = jsonDecode(res.body);
@@ -395,8 +435,11 @@ class SongAudioResolver {
                 final videoRenderer = item['videoRenderer'];
                 if (videoRenderer != null) {
                   final videoId = videoRenderer['videoId'] as String?;
-                  if (videoId != null && videoId.isNotEmpty) {
-                    return videoId;
+                  if (videoId != null &&
+                      videoId.isNotEmpty &&
+                      !ids.contains(videoId)) {
+                    ids.add(videoId);
+                    if (ids.length >= limit) return ids;
                   }
                 }
               }
@@ -404,10 +447,10 @@ class SongAudioResolver {
           }
         }
       }
-    } catch (e) {
-      debugPrint('InnerTube search error for "$query": $e');
+    } catch (_) {
+      // Silent: the race reports a lane that failed, once.
     }
-    return null;
+    return ids;
   }
 
   // ---------------------------------------------------------------------------
@@ -446,8 +489,8 @@ class SongAudioResolver {
           source: 'youtube',
           videoId: selectedVideo.id,
         );
-      } catch (e) {
-        debugPrint('YouTube fallback search error for "$query": $e');
+      } catch (_) {
+        // Silent: the race reports a lane that failed, once.
       }
     }
     return null;
@@ -470,6 +513,12 @@ class SongAudioResolver {
 
   /// Downloads full song audio to a local target file.
   /// Works with both YouTube audio streams and direct HTTP audio URLs.
+  /// Downloads full song audio to a local target file.
+  ///
+  /// A playable stream is not the same thing as a downloadable file: an HLS
+  /// playlist plays fine and saves as a few kilobytes of text. So the order
+  /// here is "a real file first" - a direct MP3 from the resolver, then a
+  /// YouTube audio stream - and the playlist is only ever a playback source.
   static Future<Duration> downloadAudioStreamToFile(
     Song song,
     File targetFile, {
@@ -477,109 +526,159 @@ class SongAudioResolver {
   }) async {
     final info = await resolveAudio(song);
     final duration = info.duration ?? song.duration;
+    final cleanTitle = _cleanText(song.title);
+    final cleanArtist = _cleanText(song.artist);
+    final query = cleanArtist.isNotEmpty ? '$cleanTitle $cleanArtist' : cleanTitle;
 
-    VideoId? videoId = info.videoId;
-    if (videoId == null && song.id.startsWith('yt_')) {
-      try {
-        videoId = VideoId(song.id.substring(3));
-      } catch (_) {}
+    // 1. A URL that is an actual audio file.
+    var directUrl = info.url;
+    if (_isHlsPlaylist(directUrl)) {
+      // SoundCloud handed back a playlist. Albumaty serves direct MP3s, so ask
+      // it for a real file before giving up on the direct route.
+      final mp3 = await AlbumatyService.resolveSongMp3(cleanTitle, cleanArtist)
+          .timeout(albumatyDeadline, onTimeout: () => null);
+      directUrl = AudioUrlGuard.isPlayable(mp3) ? mp3! : '';
     }
-
-    // 1. YouTube video stream download – use native streamsClient for proper headers & chunking
-    if (videoId != null) {
-      try {
-        final manifest = await yt.videos.streamsClient
-            .getManifest(videoId, requireWatchPage: false)
-            .timeout(const Duration(seconds: 15));
-        final audioOnlyStreams = manifest.audioOnly;
-        if (audioOnlyStreams.isNotEmpty) {
-          final bestStream = _pickBestAudioStream(audioOnlyStreams);
-          final stream = yt.videos.streamsClient.get(bestStream);
-          final sink = targetFile.openWrite();
-          var received = 0;
-          final total = bestStream.size.totalBytes;
-
-          await for (final chunk in stream) {
-            sink.add(chunk);
-            received += chunk.length;
-            if (total > 0 && onProgress != null) {
-              onProgress((received / total).clamp(0.0, 1.0));
-            }
-          }
-          await sink.flush();
-          await sink.close();
-
-          final written = targetFile.existsSync() ? targetFile.lengthSync() : 0;
-          if (AudioFileValidator.isUsable(bytes: written, duration: duration)) {
-            debugPrint('✅ Downloaded "${song.title}" via YouTube streamsClient ($written bytes)');
-            return duration;
-          }
-          debugPrint('⚠️ Rejected YouTube download for "${song.title}": '
-              '${AudioFileValidator.rejectionReason(bytes: written, duration: duration)}');
-          if (targetFile.existsSync()) {
-            try { targetFile.deleteSync(); } catch (_) {}
-          }
-        }
-      } catch (e) {
-        debugPrint('YouTube streamsClient download error for ${videoId.value}: $e');
-        if (targetFile.existsSync()) {
-          try {
-            targetFile.deleteSync();
-          } catch (_) {}
-        }
+    if (directUrl.isNotEmpty &&
+        AudioUrlGuard.isPlayable(directUrl) &&
+        !_isHlsPlaylist(directUrl) &&
+        !directUrl.contains('googlevideo.com')) {
+      if (await _downloadDirectUrl(directUrl, targetFile, duration, onProgress)) {
+        debugPrint('✅ Downloaded "${song.title}" via direct HTTP stream');
+        return duration;
       }
     }
 
-    // 2. Direct HTTP stream download (Deezer / Albumaty / Internet Archive) – non-googlevideo only
-    final directUrl = info.url.isNotEmpty ? info.url : song.audioUrl;
-    if (directUrl.isNotEmpty &&
-        (directUrl.startsWith('http://') || directUrl.startsWith('https://')) &&
-        !directUrl.contains('googlevideo.com')) {
-      final client = http.Client();
+    // 2. YouTube audio, starting with the id the resolver already found.
+    final candidates = <VideoId>[];
+    void addCandidate(VideoId? id) {
+      if (id == null || id.value.isEmpty) return;
+      if (candidates.any((existing) => existing.value == id.value)) return;
+      candidates.add(id);
+    }
+
+    addCandidate(info.videoId);
+    if (song.id.startsWith('yt_')) {
       try {
-        final request = http.Request('GET', Uri.parse(directUrl));
-        final response = await client.send(request).timeout(const Duration(seconds: 25));
-        if (response.statusCode >= 200 && response.statusCode < 300) {
-          final total = response.contentLength ?? 0;
-          var received = 0;
-          final sink = targetFile.openWrite();
+        addCandidate(VideoId(song.id.substring(3)));
+      } catch (_) {}
+    }
+    if (candidates.isEmpty) {
+      // A fresh search is the last way to get a file for a track whose only
+      // playable source was a playlist.
+      for (final id in await _searchYouTubeInnerTubeCandidates(query, limit: 3)) {
+        try {
+          addCandidate(VideoId(id));
+        } catch (_) {}
+      }
+    }
 
-          await for (final chunk in response.stream) {
-            sink.add(chunk);
-            received += chunk.length;
-            if (total > 0 && onProgress != null) {
-              onProgress((received / total).clamp(0.0, 1.0));
-            }
-          }
-          await sink.flush();
-          await sink.close();
-
-          final written = targetFile.existsSync() ? targetFile.lengthSync() : 0;
-          if (AudioFileValidator.isUsable(bytes: written, duration: duration)) {
-            debugPrint('✅ Downloaded "${song.title}" via direct HTTP stream ($written bytes)');
-            return duration;
-          }
-          // A few kilobytes is a preview, an error page or a truncated segment.
-          // Saying so here is what stops it becoming a mystery in the store.
-          debugPrint('⚠️ Rejected direct download for "${song.title}" from '
-              '${Uri.parse(directUrl).host}: '
-              '${AudioFileValidator.rejectionReason(bytes: written, duration: duration)}');
-          if (targetFile.existsSync()) {
-            try { targetFile.deleteSync(); } catch (_) {}
-          }
-        }
-      } catch (e) {
-        debugPrint('Direct HTTP download error: $e');
-        if (targetFile.existsSync()) {
-          try {
-            targetFile.deleteSync();
-          } catch (_) {}
-        }
-      } finally {
-        client.close();
+    for (final videoId in candidates) {
+      if (await _downloadYouTubeAudio(videoId, targetFile, duration, onProgress)) {
+        return duration;
       }
     }
 
     throw Exception('تعذر تحميل الأغنية "${song.title}". يرجى التحقق من اتصال الإنترنت.');
+  }
+
+  /// One YouTube audio download. Returns true when a usable file was written.
+  static Future<bool> _downloadYouTubeAudio(
+    VideoId videoId,
+    File targetFile,
+    Duration duration,
+    void Function(double progress)? onProgress,
+  ) async {
+    try {
+      final manifest = await yt.videos.streamsClient
+          .getManifest(videoId, requireWatchPage: false)
+          .timeout(const Duration(seconds: 10));
+      final audioOnlyStreams = manifest.audioOnly;
+      if (audioOnlyStreams.isEmpty) return false;
+
+      final bestStream = _pickBestAudioStream(audioOnlyStreams);
+      final stream = yt.videos.streamsClient.get(bestStream);
+      final sink = targetFile.openWrite();
+      var received = 0;
+      final total = bestStream.size.totalBytes;
+
+      await for (final chunk in stream) {
+        sink.add(chunk);
+        received += chunk.length;
+        if (total > 0 && onProgress != null) {
+          onProgress((received / total).clamp(0.0, 1.0));
+        }
+      }
+      await sink.flush();
+      await sink.close();
+
+      final written = targetFile.existsSync() ? targetFile.lengthSync() : 0;
+      if (AudioFileValidator.isUsable(bytes: written, duration: duration)) {
+        debugPrint('✅ Downloaded via YouTube streamsClient (${videoId.value}, $written bytes)');
+        return true;
+      }
+      debugPrint('⚠️ Rejected YouTube download for ${videoId.value}: '
+          '${AudioFileValidator.rejectionReason(bytes: written, duration: duration)}');
+      if (targetFile.existsSync()) {
+        try { targetFile.deleteSync(); } catch (_) {}
+      }
+      return false;
+    } catch (e) {
+      debugPrint('YouTube streamsClient download error for ${videoId.value}: $e');
+      if (targetFile.existsSync()) {
+        try { targetFile.deleteSync(); } catch (_) {}
+      }
+      return false;
+    }
+  }
+
+  /// One direct HTTP download. Returns true when a usable file was written.
+  static Future<bool> _downloadDirectUrl(
+    String url,
+    File targetFile,
+    Duration duration,
+    void Function(double progress)? onProgress,
+  ) async {
+    final client = http.Client();
+    try {
+      final request = http.Request('GET', Uri.parse(url));
+      final response = await client.send(request).timeout(const Duration(seconds: 25));
+      if (response.statusCode < 200 || response.statusCode >= 300) return false;
+
+      final total = response.contentLength ?? 0;
+      var received = 0;
+      final sink = targetFile.openWrite();
+
+      await for (final chunk in response.stream) {
+        sink.add(chunk);
+        received += chunk.length;
+        if (total > 0 && onProgress != null) {
+          onProgress((received / total).clamp(0.0, 1.0));
+        }
+      }
+      await sink.flush();
+      await sink.close();
+
+      final written = targetFile.existsSync() ? targetFile.lengthSync() : 0;
+      if (AudioFileValidator.isUsable(bytes: written, duration: duration)) {
+        return true;
+      }
+      // A few kilobytes is a preview, an error page or a truncated segment.
+      // Saying so here is what stops it becoming a mystery in the store.
+      debugPrint('⚠️ Rejected direct download from ${AudioUrlGuard.describe(url)}: '
+          '${AudioFileValidator.rejectionReason(bytes: written, duration: duration)}');
+      if (targetFile.existsSync()) {
+        try { targetFile.deleteSync(); } catch (_) {}
+      }
+      return false;
+    } catch (e) {
+      debugPrint('Direct HTTP download error from ${AudioUrlGuard.describe(url)}: $e');
+      if (targetFile.existsSync()) {
+        try { targetFile.deleteSync(); } catch (_) {}
+      }
+      return false;
+    } finally {
+      client.close();
+    }
   }
 }
