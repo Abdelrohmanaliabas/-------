@@ -6,6 +6,7 @@ import 'package:http/http.dart' as http;
 import 'package:youtube_explode_dart/youtube_explode_dart.dart';
 import '../../domain/models/song.dart';
 import 'albumaty_service.dart';
+import 'audio_file_validator.dart';
 
 /// Information regarding the resolved audio stream.
 class ResolvedAudioInfo {
@@ -508,13 +509,15 @@ class SongAudioResolver {
           await sink.flush();
           await sink.close();
 
-          if (received > 10240 && targetFile.existsSync() && targetFile.lengthSync() > 10240) {
-            debugPrint('✅ Downloaded "${song.title}" via YouTube streamsClient ($received bytes)');
+          final written = targetFile.existsSync() ? targetFile.lengthSync() : 0;
+          if (AudioFileValidator.isUsable(bytes: written, duration: duration)) {
+            debugPrint('✅ Downloaded "${song.title}" via YouTube streamsClient ($written bytes)');
             return duration;
-          } else {
-            if (targetFile.existsSync()) {
-              try { targetFile.deleteSync(); } catch (_) {}
-            }
+          }
+          debugPrint('⚠️ Rejected YouTube download for "${song.title}": '
+              '${AudioFileValidator.rejectionReason(bytes: written, duration: duration)}');
+          if (targetFile.existsSync()) {
+            try { targetFile.deleteSync(); } catch (_) {}
           }
         }
       } catch (e) {
@@ -551,13 +554,18 @@ class SongAudioResolver {
           await sink.flush();
           await sink.close();
 
-          if (received > 10240 && targetFile.existsSync() && targetFile.lengthSync() > 10240) {
-            debugPrint('✅ Downloaded "${song.title}" via direct HTTP stream ($received bytes)');
+          final written = targetFile.existsSync() ? targetFile.lengthSync() : 0;
+          if (AudioFileValidator.isUsable(bytes: written, duration: duration)) {
+            debugPrint('✅ Downloaded "${song.title}" via direct HTTP stream ($written bytes)');
             return duration;
-          } else {
-            if (targetFile.existsSync()) {
-              try { targetFile.deleteSync(); } catch (_) {}
-            }
+          }
+          // A few kilobytes is a preview, an error page or a truncated segment.
+          // Saying so here is what stops it becoming a mystery in the store.
+          debugPrint('⚠️ Rejected direct download for "${song.title}" from '
+              '${Uri.parse(directUrl).host}: '
+              '${AudioFileValidator.rejectionReason(bytes: written, duration: duration)}');
+          if (targetFile.existsSync()) {
+            try { targetFile.deleteSync(); } catch (_) {}
           }
         }
       } catch (e) {

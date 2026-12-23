@@ -8,6 +8,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../core/utils/arabic_text.dart';
+import 'audio_file_validator.dart';
 import '../../domain/models/song.dart';
 import 'song_audio_resolver.dart';
 
@@ -178,6 +179,9 @@ class OfflineStore {
   final Map<String, double> _currentProgress = {};
 
   Directory? _dir;
+
+  /// Why the last save failed, in words the UI can show.
+  String? lastError;
   bool _loaded = false;
   Future<void>? _loading;
   Future<void> _queue = Future<void>.value();
@@ -427,10 +431,20 @@ class OfflineStore {
         },
       );
       final bytes = await target.length();
-      if (bytes < 16 * 1024) {
-        // A few kilobytes is an error page, not audio.
+      final expected = duration.inSeconds > 0 ? duration : song.duration;
+      if (!AudioFileValidator.isUsable(bytes: bytes, duration: expected)) {
+        // Say exactly what arrived and why it is not the track, then leave no
+        // half-file behind. The previous version threw an exception whose path
+        // was empty, which read like a missing destination when the real
+        // problem was a 13 KB download for a four minute song.
+        lastError = 'تعذر حفظ "${song.title}" - '
+            '${AudioFileValidator.rejectionReason(bytes: bytes, duration: expected)}';
+        debugPrint('OfflineStore rejected "${song.title}" at $target: $lastError');
         await target.delete();
-        throw const FileSystemException('downloaded file was too small to be audio');
+        // The stream URL that produced this is cached and would produce the same
+        // junk again; drop it so the next attempt resolves fresh.
+        SongAudioResolver.clearCache(song);
+        return null;
       }
       final saved = song.copyWith(
         isDownloaded: true,

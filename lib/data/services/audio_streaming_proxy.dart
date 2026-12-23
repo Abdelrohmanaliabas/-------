@@ -84,6 +84,15 @@ class AudioStreamingProxy {
     return 'http://127.0.0.1:$_port/play?id=${Uri.encodeComponent(song.id)}';
   }
 
+  /// True when a stream URL is actually usable. A player response for an
+  /// unavailable video yields an empty url, and handing that to Uri.parse deep
+  /// inside the proxy is how "No host specified in URI" used to appear.
+  static bool _isUsableStreamUrl(String url) {
+    if (url.isEmpty) return false;
+    final uri = Uri.tryParse(url);
+    return uri != null && uri.host.isNotEmpty;
+  }
+
   /// Pre-fetches and caches the best audio stream info for a video.
   static Future<bool> preloadStream(String videoId) async {
     try {
@@ -109,9 +118,14 @@ class AudioStreamingProxy {
         final mp4Streams = audioStreams
             .where((s) => s.container.name.toLowerCase() == 'mp4')
             .toList();
-        bestStream = mp4Streams.isNotEmpty
+        final chosen = mp4Streams.isNotEmpty
             ? mp4Streams.withHighestBitrate()
             : audioStreams.withHighestBitrate();
+        if (!_isUsableStreamUrl(chosen.url.toString())) {
+          debugPrint('Stream for $videoId has no usable URL (video unavailable or age-gated)');
+          return false;
+        }
+        bestStream = chosen;
         _streamInfoCache[videoId] = bestStream;
       }
 
@@ -399,9 +413,16 @@ class AudioStreamingProxy {
         final mp4Streams = audioStreams
             .where((s) => s.container.name.toLowerCase() == 'mp4')
             .toList();
-        bestStream = mp4Streams.isNotEmpty
+        final chosen = mp4Streams.isNotEmpty
             ? mp4Streams.withHighestBitrate()
             : audioStreams.withHighestBitrate();
+        if (!_isUsableStreamUrl(chosen.url.toString())) {
+          debugPrint('Stream for $videoId has no usable URL; refusing to serve it');
+          req.response.statusCode = HttpStatus.badGateway;
+          await req.response.close();
+          return;
+        }
+        bestStream = chosen;
         _streamInfoCache[videoId] = bestStream;
       } catch (e) {
         debugPrint('Stream manifest fetch error for $videoId: $e');
@@ -457,6 +478,12 @@ class AudioStreamingProxy {
     int? totalBytes,
     String? videoId,
   }) async {
+    if (!_isUsableStreamUrl(targetUrl)) {
+      debugPrint('Refusing to proxy an empty or hostless URL for ${videoId ?? 'unknown video'}');
+      req.response.statusCode = HttpStatus.badGateway;
+      await req.response.close();
+      return;
+    }
     final rangeHeader = req.headers.value('range');
     final isHead = req.method == 'HEAD';
 

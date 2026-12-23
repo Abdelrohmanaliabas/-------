@@ -4,11 +4,13 @@ import 'package:flutter/foundation.dart';
 import 'package:audio_session/audio_session.dart';
 import 'package:just_audio/just_audio.dart';
 import 'package:just_audio_background/just_audio_background.dart';
+import '../../core/utils/app_exceptions.dart';
 import '../../domain/models/song.dart';
 import '../mock/sample_music_data.dart';
 import 'audio_streaming_proxy.dart';
 import 'download_service.dart';
 import 'media_item_factory.dart';
+import 'playback_attempt_tracker.dart';
 import 'notification_permission.dart';
 import 'offline_store.dart';
 import 'listening_history_service.dart';
@@ -43,6 +45,10 @@ class AudioPlayerService {
   int _currentIndex = -1;
 
   final _currentSongController = StreamController<Song?>.broadcast();
+  final _errorController = StreamController<String>.broadcast();
+
+  /// A track that cannot be played must fail, not retry forever.
+  static final PlaybackAttemptTracker _attempts = PlaybackAttemptTracker();
   final _queueController = StreamController<List<Song>>.broadcast();
 
   AudioPlayerService() {
@@ -96,6 +102,7 @@ class AudioPlayerService {
       (_currentIndex >= 0 && _currentIndex < _queue.length) ? _queue[_currentIndex] : null;
 
   Stream<Song?> get currentSongStream => _currentSongController.stream;
+  Stream<String> get errorStream => _errorController.stream;
   Stream<List<Song>> get queueStream => _queueController.stream;
   Stream<Duration> get positionStream => _player.positionStream;
   Stream<Duration> get bufferedPositionStream => _player.bufferedPositionStream;
@@ -159,6 +166,13 @@ class AudioPlayerService {
   }
 
   Future<AudioSource> _createAudioSource(Song song, {bool isFallback = false}) async {
+    if (!_attempts.canAttempt(song.id)) {
+      final message = 'تعذر تشغيل "${song.title}" بعد عدة محاولات. '
+          'قد يكون المقطع غير متاح أو محذوفًا من المصدر.';
+      debugPrint('Playback budget exhausted for "${song.title}"');
+      _errorController.add(message);
+      throw AudioPlayerException(message: message);
+    }
     // 1. Check if song has an existing offline file on device (skip if this is a fallback attempt)
     if (!isFallback) {
       final offlinePath = await DownloadService.findOfflinePathForSong(song);
@@ -237,6 +251,11 @@ class AudioPlayerService {
 
       // PRE-LOAD the stream manifest into the proxy cache BEFORE ExoPlayer connects.
       bool preloaded = await AudioStreamingProxy.preloadStream(ytVideoIdStr);
+      if (!preloaded) {
+        _attempts.recordFailure(song.id, videoId: ytVideoIdStr);
+        debugPrint('Preload failed for "$ytVideoIdStr" on "${song.title}" '
+            '(${_attempts.attemptsFor(song.id)}/${_attempts.maxAttempts} attempts used)');
+      }
       if (!preloaded && !isFallback) {
         debugPrint('⚠️ Preload failed for $ytVideoIdStr; attempting fresh fallback search for "${song.title}"…');
         try {
@@ -256,8 +275,18 @@ class AudioPlayerService {
             );
           }
           if (fallbackAudio.videoId != null) {
-            ytVideoIdStr = fallbackAudio.videoId!.value;
-            preloaded = await AudioStreamingProxy.preloadStream(ytVideoIdStr);
+            final candidate = fallbackAudio.videoId!.value;
+            if (_attempts.hasFailed(song.id, candidate)) {
+              // A fresh search that hands back the id we just rejected is not a
+              // fallback, it is the same failure again.
+              debugPrint('Fallback search returned the unavailable id $candidate; ignoring it.');
+            } else {
+              ytVideoIdStr = candidate;
+              preloaded = await AudioStreamingProxy.preloadStream(ytVideoIdStr);
+              if (!preloaded) {
+                _attempts.recordFailure(song.id, videoId: ytVideoIdStr);
+              }
+            }
           }
         } catch (e) {
           debugPrint('Fallback search error: $e');
@@ -301,6 +330,9 @@ class AudioPlayerService {
     final song = _queue[_currentIndex];
     _currentSongController.add(song);
     ListeningHistoryService.recordSongPlayed(song);
+    // A deliberate play deserves a fresh budget; the retries inside this one
+    // call are what the budget counts.
+    _attempts.reset(song.id);
 
     try {
       await _player.stop();
@@ -354,6 +386,8 @@ class AudioPlayerService {
           return;
         }
         debugPrint('Fallback also failed for "${song.title}": $fallbackErr');
+        _errorController.add('تعذر تشغيل "${song.title}". '
+            'جرّب أغنية أخرى أو تحقق من الاتصال.');
       }
     }
   }
@@ -664,6 +698,7 @@ class AudioPlayerService {
   }
 
   Future<void> dispose() async {
+    await _errorController.close();
     await _player.dispose();
     await _currentSongController.close();
     await _queueController.close();

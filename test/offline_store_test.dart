@@ -24,7 +24,9 @@ Future<Duration> _fakeDownloader(
 }) async {
   onProgress?.call(0.5);
   final sink = target.openWrite();
-  sink.add(List<int>.filled(40 * 1024, 7));
+  // A realistic size for a three minute track: the store rejects anything
+  // smaller than the duration can justify, which is the point of the guard.
+  sink.add(List<int>.filled(800 * 1024, 7));
   await sink.flush();
   await sink.close();
   onProgress?.call(1);
@@ -81,8 +83,8 @@ void main() {
   });
 
   test('evicts the least recently played track when over budget', () async {
-    // Room for roughly two 40 KB files.
-    final store = build(quota: 90 * 1024);
+    // Room for roughly two 800 KB files.
+    final store = build(quota: 1800 * 1024);
     await store.save(_song('a'), source: 'youtube');
     await store.save(_song('b'), source: 'youtube');
     await store.touch('a'); // a is now the most recent
@@ -91,11 +93,11 @@ void main() {
     expect(await store.has('b'), isFalse, reason: 'oldest unpinned should go first');
     expect(await store.has('a'), isTrue);
     expect(await store.has('c'), isTrue);
-    expect(await store.totalBytes(), lessThanOrEqualTo(90 * 1024));
+    expect(await store.totalBytes(), lessThanOrEqualTo(1800 * 1024));
   });
 
   test('pinned tracks are never evicted', () async {
-    final store = build(quota: 90 * 1024);
+    final store = build(quota: 1800 * 1024);
     await store.save(_song('keep'), source: 'youtube', pinned: true);
     await store.save(_song('b'), source: 'youtube');
     await store.save(_song('c'), source: 'youtube');

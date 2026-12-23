@@ -78,6 +78,18 @@ class AudioPlayerNotifier extends StateNotifier<PlayerStateData> {
   }
 
   void _initListeners() {
+    // A track that cannot be played now says so instead of looping in the
+    // background with nothing on screen.
+    _subscriptions.add(
+      _service.errorStream.listen((message) {
+        state = state.copyWith(
+          errorMessage: message,
+          isPlaying: false,
+          isBuffering: false,
+        );
+      }),
+    );
+
     _subscriptions.add(
       _service.currentSongStream.listen((song) {
         state = state.copyWith(
