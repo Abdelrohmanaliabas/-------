@@ -9,10 +9,20 @@ import '../mock/sample_music_data.dart';
 import 'audio_streaming_proxy.dart';
 import 'download_service.dart';
 import 'listening_history_service.dart';
+import 'mood_engine.dart';
 import 'song_audio_resolver.dart';
 
 class AudioPlayerService {
   final AudioPlayer _player = AudioPlayer();
+
+  /// Source of the last resolved stream (youtube, albumaty, soundcloud, local...).
+  /// Recorded so the offline copy knows what it is saving.
+  String _lastResolvedSource = 'stream';
+
+  /// When the queue ends, keep going with something from the same artist or the
+  /// same family of music instead of stopping or jumping to something unrelated.
+  bool radioAutoplay = true;
+  bool _radioLoading = false;
 
   List<Song> _queue = [];
   int _currentIndex = -1;
@@ -99,6 +109,8 @@ class AudioPlayerService {
           skipToNext();
         } else if (_player.loopMode == LoopMode.all && _queue.isNotEmpty) {
           skipToIndex(0);
+        } else {
+          unawaited(_continueWithRadio());
         }
       }
     });
@@ -144,6 +156,8 @@ class AudioPlayerService {
           ? resolvedAudio.duration!
           : song.duration,
     );
+
+    _lastResolvedSource = resolvedAudio.source;
 
     // Update queue element so UI slider & mini-player reflect real duration
     final qIndex = (_currentIndex >= 0 && _currentIndex < _queue.length && _queue[_currentIndex].id == song.id)
@@ -265,6 +279,10 @@ class AudioPlayerService {
       final source = await _createAudioSource(song, isFallback: false);
       await _player.setAudioSource(source, initialPosition: Duration.zero);
       await _player.play();
+
+      // Every track he actually plays is kept on the device, so the songs in his
+      // ears today are the ones that work with no network tomorrow.
+      unawaited(DownloadService().autoSavePlayed(song, source: _lastResolvedSource));
 
       // Preload next track quietly in background so next click is instant
       _preloadNextSong();
@@ -461,6 +479,62 @@ class AudioPlayerService {
         _currentSongController.add(null);
       }
     }
+  }
+
+  /// Builds and plays a same-vibe continuation for the track that just ended.
+  ///
+  /// The candidate pool is what the device already knows: the offline library,
+  /// his recent and completed history, and the curated catalogue. Ranking lives
+  /// in MoodEngine - same artist, same maqam or genre, artists he finishes songs
+  /// from, and tracks that have followed this one before.
+  Future<void> _continueWithRadio() async {
+    if (!radioAutoplay || _radioLoading) return;
+    final seed = currentSong;
+    if (seed == null) return;
+    _radioLoading = true;
+    try {
+      final pool = <Song>[];
+      final seen = <String>{};
+      for (final song in await DownloadService().getDownloadedSongs()) {
+        if (seen.add(song.id)) pool.add(song);
+      }
+      for (final song in await ListeningHistoryService.getCompletedSongs(limit: 30)) {
+        if (seen.add(song.id)) pool.add(song);
+      }
+      for (final song in await ListeningHistoryService.getRecentlyPlayed(limit: 30)) {
+        if (seen.add(song.id)) pool.add(song);
+      }
+      for (final song in SampleMusicData.songs) {
+        if (seen.add(song.id)) pool.add(song);
+      }
+      if (pool.isEmpty) return;
+
+      final signals = MoodSignals.fromHistory(
+        completed: await ListeningHistoryService.getCompletedSongs(limit: 30),
+        recent: await ListeningHistoryService.getRecentlyPlayed(limit: 30),
+        favoriteIds: const <String>{},
+      );
+      final next = const MoodEngine().rank(
+        seed: seed,
+        pool: pool,
+        signals: signals,
+        limit: 10,
+      );
+      if (next.isEmpty) return;
+      for (final song in next) {
+        if (!_queue.any((s) => s.id == song.id)) _queue.add(song);
+      }
+      _queueController.add(_queue);
+      await skipToIndex(_queue.length - next.length);
+    } catch (e) {
+      debugPrint('Radio continuation failed: $e');
+    } finally {
+      _radioLoading = false;
+    }
+  }
+
+  void setRadioAutoplay(bool enabled) {
+    radioAutoplay = enabled;
   }
 
   Future<void> stop() async {

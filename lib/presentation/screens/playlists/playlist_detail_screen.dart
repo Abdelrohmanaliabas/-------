@@ -2,9 +2,11 @@ import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:mazikty/domain/models/playlist.dart';
+import 'package:mazikty/domain/models/song.dart';
 import 'package:mazikty/presentation/providers/audio_player_provider.dart';
 import 'package:mazikty/presentation/providers/favorites_provider.dart';
 import 'package:mazikty/presentation/providers/playlists_provider.dart';
+import 'package:mazikty/presentation/providers/service_providers.dart';
 import 'package:mazikty/presentation/widgets/song_tile.dart';
 import 'create_playlist_dialog.dart';
 
@@ -25,7 +27,12 @@ class PlaylistDetailScreen extends ConsumerWidget {
         ) ??
         playlist;
 
-    final songs = currentPlaylist.songs;
+    // A playlist found by search arrives without its songs; they are fetched the
+    // first time it is opened.
+    final remoteSongs = ref.watch(remotePlaylistSongsProvider(currentPlaylist.id));
+    final songs = currentPlaylist.songs.isNotEmpty
+        ? currentPlaylist.songs
+        : (remoteSongs.value ?? const <Song>[]);
     final favState = ref.watch(favoritesProvider);
     final favIds = favState.value?.map((s) => s.id).toSet() ?? {};
     final isSaved = favIds.contains(currentPlaylist.id);

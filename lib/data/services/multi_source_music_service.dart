@@ -6,8 +6,11 @@ import '../../domain/models/artist.dart';
 import '../../domain/models/album.dart';
 import '../../domain/models/playlist.dart';
 import '../../domain/models/genre.dart';
+import '../../core/utils/arabic_text.dart';
 import '../mock/sample_music_data.dart';
+import 'lyrics_service.dart';
 import 'music_api_service.dart';
+import 'playlist_catalog_service.dart';
 import 'song_audio_resolver.dart';
 
 /// Comprehensive multi-source music aggregator querying 15+ music APIs & engines
@@ -22,16 +25,7 @@ class MultiSourceMusicApiService implements MusicApiService {
   // -------------------------------------------------------------
   // Arabic Normalization & Transliteration Helper
   // -------------------------------------------------------------
-  static String _normalizeArabic(String text) {
-    return text
-        .replaceAll(RegExp(r'[\u064B-\u065F\u0670]'), '') // Remove Tashkeel/harakat
-        .replaceAll(RegExp(r'[أإآا]'), 'ا')
-        .replaceAll('ة', 'ه')
-        .replaceAll('ى', 'ي')
-        .replaceAll(RegExp(r'\s+'), ' ')
-        .trim()
-        .toLowerCase();
-  }
+  static String _normalizeArabic(String text) => ArabicText.normalize(text);
 
   static final Map<String, List<String>> _arabicToEnglishTransliterations = {
     'عود البطل': ['oud al batal', 'oud el batal', 'hassan shakosh', 'omar kamal'],
@@ -1005,6 +999,16 @@ class MultiSourceMusicApiService implements MusicApiService {
     return uniqueSongs;
   }
 
+  static final LyricsService _lyricsService = LyricsService();
+  static final PlaylistCatalogService _playlistCatalog = PlaylistCatalogService();
+
+  /// Songs whose lyrics contain the query. Titles are never matched here; the
+  /// service returns only tracks where the words actually appear.
+  Future<List<Song>> _searchLyrics(String query) async {
+    final matches = await _lyricsService.search(query);
+    return matches.map((m) => m.toSong()).toList();
+  }
+
   // -------------------------------------------------------------
   // 15+ API Parallel Aggregated Search Implementation
   // -------------------------------------------------------------
@@ -1079,9 +1083,17 @@ class MultiSourceMusicApiService implements MusicApiService {
     // Source 11: MusicBrainz Recording Search
     futures.add(_searchMusicBrainz(q));
 
+    // Source 12: Lyrics. The only way to find a song from a line he remembers
+    // rather than from its title.
+    futures.add(_searchLyrics(q));
+
     // Run all APIs concurrently with error resilience
+    // A slow source must not hold the whole search hostage: whatever has not
+    // answered within 2.5s is dropped and the rest is shown.
     final results = await Future.wait(
-      futures.map((f) => f.catchError((_) => <Song>[])),
+      futures.map((f) => f
+          .timeout(const Duration(milliseconds: 2500), onTimeout: () => <Song>[])
+          .catchError((_) => <Song>[])),
     );
 
     final aggregated = <Song>[...localMatches];
@@ -1511,31 +1523,17 @@ class MultiSourceMusicApiService implements MusicApiService {
       return nameMatch || descMatch || normMatch;
     }).toList();
 
-    // Query Deezer live playlists
+    // Whole playlists, not just tracks. A mood word like "جيم" is expanded to
+    // the queries a catalogue actually indexes before asking.
+    List<Playlist> remote = const [];
     try {
-      final uri = Uri.parse('https://api.deezer.com/search/playlist?q=${Uri.encodeComponent(query)}&limit=15');
-      final res = await _client.get(uri).timeout(const Duration(seconds: 4));
-      if (res.statusCode == 200) {
-        final data = json.decode(res.body) as Map<String, dynamic>;
-        final list = data['data'] as List<dynamic>? ?? [];
-        final remotePlaylists = list.map((item) {
-          final pic = item['picture_big'] as String? ??
-              item['picture_medium'] as String? ??
-              'https://cdn-images.dzcdn.net/images/cover/55cb6633ae9b1a4dfa168b72707747d7/500x500-000000-80-0-0.jpg';
-          return Playlist(
-            id: 'deezer_pl_${item['id']}',
-            name: item['title'] as String? ?? 'قائمة تشغيل',
-            artworkUrl: pic,
-            description: 'قائمة تشغيل من إعداد ديزر (${item['nb_tracks'] ?? 0} مقطع)',
-          );
-        }).toList();
-
-        final combined = <Playlist>[...localMatches, ...remotePlaylists];
-        final seen = <String>{};
-        return combined.where((p) => seen.add(p.name.toLowerCase())).toList();
-      }
+      remote = await _playlistCatalog
+          .searchPlaylists(query)
+          .timeout(const Duration(milliseconds: 3000), onTimeout: () => const <Playlist>[]);
     } catch (_) {}
 
-    return localMatches;
+    final combined = <Playlist>[...localMatches, ...remote];
+    final seen = <String>{};
+    return combined.where((p) => seen.add(p.name.toLowerCase())).toList();
   }
 }
