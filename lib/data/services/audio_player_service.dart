@@ -7,6 +7,7 @@ import 'package:just_audio_background/just_audio_background.dart';
 import '../../core/utils/app_exceptions.dart';
 import '../../domain/models/song.dart';
 import '../mock/sample_music_data.dart';
+import 'audio_prefetch.dart';
 import 'audio_streaming_proxy.dart';
 import 'audio_url_guard.dart';
 import 'download_service.dart';
@@ -48,6 +49,19 @@ class AudioPlayerService {
 
   final _currentSongController = StreamController<Song?>.broadcast();
   final _errorController = StreamController<String>.broadcast();
+
+  /// Warming the runway is deferred: resolving the next track at the instant
+  /// playback starts competes with the first bytes of the track he is waiting
+  /// to hear, on the same connection.
+  static const Duration warmAheadDelay = Duration(milliseconds: 1200);
+
+  /// A track is only kept for offline once it has actually been listened to.
+  /// Starting the download at second zero spent his bandwidth on tracks he
+  /// skipped, and took it from the track that was still loading.
+  static const int autoSaveAfterSeconds = 5;
+
+  Timer? _warmTimer;
+  StreamSubscription<Duration>? _autoSaveSubscription;
 
   /// A track that cannot be played must fail, not retry forever.
   static final PlaybackAttemptTracker _attempts = PlaybackAttemptTracker();
@@ -153,8 +167,7 @@ class AudioPlayerService {
       _queueController.add(_queue);
       ListeningHistoryService.recordSongPlayed(song);
       unawaited(NotificationPermission.ensureWhenPlaying());
-      unawaited(DownloadService().autoSavePlayed(song, source: _lastResolvedSource));
-      unawaited(_ensureAhead());
+      _scheduleWarmAhead();
     });
 
     _player.positionStream.listen((pos) {
@@ -316,10 +329,9 @@ class AudioPlayerService {
 
       // Every track he actually plays is kept on the device, so the songs in his
       // ears today are the ones that work with no network tomorrow.
-      unawaited(DownloadService().autoSavePlayed(song, source: _lastResolvedSource));
+      _scheduleAutoSave(song, _lastResolvedSource);
 
-      unawaited(_ensureAhead());
-      _preloadNextSong();
+      _scheduleWarmAhead();
     } catch (e) {
       if (e.toString().contains('interrupted') || e.toString().contains('abort')) {
         debugPrint('Playback loading superseded by new track request.');
@@ -347,8 +359,8 @@ class AudioPlayerService {
         _appended = 1;
         await _player.setAudioSources([fallbackSource], initialPosition: Duration.zero);
         await _player.play();
-        unawaited(_ensureAhead());
-        _preloadNextSong();
+        _scheduleAutoSave(song, _lastResolvedSource);
+        _scheduleWarmAhead();
       } catch (fallbackErr) {
         if (fallbackErr.toString().contains('interrupted') ||
             fallbackErr.toString().contains('abort')) {
@@ -389,21 +401,52 @@ class AudioPlayerService {
     }
   }
 
-  void _preloadNextSong() {
-    if (_currentIndex + 1 < _queue.length) {
-      final nextSong = _queue[_currentIndex + 1];
-      // Resolve audio metadata AND pre-load the proxy stream in background
-      // so the next track starts instantly when the user skips
-      unawaited(SongAudioResolver.resolveAudio(nextSong).then((info) {
-        final videoId = info.videoId?.value ??
-            (nextSong.id.startsWith('yt_') ? nextSong.id.substring(3) : null);
-        if (videoId != null && videoId.isNotEmpty) {
-          AudioStreamingProxy.ensureStarted().then((_) {
-            AudioStreamingProxy.preloadStream(videoId);
-          });
-        }
-      }, onError: (_) {}));
+  /// Fills the runway a moment after playback starts: resolves the next track,
+  /// warms its first bytes, hands it to the playlist, then resolves the one
+  /// after that.
+  ///
+  /// Doing this at second zero was paying for the next track's search while the
+  /// current one was still buffering.
+  void _scheduleWarmAhead() {
+    _warmTimer?.cancel();
+    _warmTimer = Timer(warmAheadDelay, () {
+      unawaited(_warmRunway());
+    });
+  }
+
+  Future<void> _warmRunway() async {
+    if (_currentIndex < 0) return;
+
+    // The next track: resolve, warm its bytes, then append it. The append is a
+    // cache hit because the resolve just happened, so it does not race again.
+    final nextIndex = _currentIndex + 1;
+    if (nextIndex < _queue.length) {
+      await AudioPrefetch.warm(_queue[nextIndex]);
     }
+    await _ensureAhead();
+
+    // One more ahead, URL only: it makes the second Next press instant without
+    // spending any data on a track he may never reach.
+    final secondIndex = _currentIndex + 2;
+    if (secondIndex < _queue.length) {
+      unawaited(SongAudioResolver.resolveAudio(_queue[secondIndex])
+          .catchError((Object e) {
+        debugPrint('Second-ahead resolve failed: $e');
+        return const ResolvedAudioInfo(url: '', source: 'none');
+      }));
+    }
+  }
+
+  /// Starts the offline copy once the track has been listened to for a few
+  /// seconds, not at second zero.
+  void _scheduleAutoSave(Song song, String source) {
+    _autoSaveSubscription?.cancel();
+    _autoSaveSubscription = _player.positionStream.listen((position) {
+      if (position.inSeconds < autoSaveAfterSeconds) return;
+      _autoSaveSubscription?.cancel();
+      _autoSaveSubscription = null;
+      unawaited(DownloadService().autoSavePlayed(song, source: source));
+    });
   }
 
   Future<void> playSong(Song song, {List<Song>? playlist}) async {
@@ -667,6 +710,8 @@ class AudioPlayerService {
   }
 
   Future<void> dispose() async {
+    _warmTimer?.cancel();
+    await _autoSaveSubscription?.cancel();
     await _errorController.close();
     await _player.dispose();
     await _currentSongController.close();

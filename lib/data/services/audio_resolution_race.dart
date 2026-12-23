@@ -62,6 +62,7 @@ class AudioResolutionRace {
   String? winnerLabel;
 
   final Completer<ResolvedAudioInfo?> _done = Completer<ResolvedAudioInfo?>();
+  String? _candidateLabel;
   int _directOutstanding = 0;
   int _outstanding = 0;
   bool _graceElapsed = false;
@@ -134,6 +135,7 @@ class AudioResolutionRace {
       }
       if (_videoCandidate == null) {
         _videoCandidate = info;
+        _candidateLabel = lane.label;
         _graceTimer = Timer(directGrace, () {
           _graceElapsed = true;
           _maybeFinish();
@@ -153,7 +155,7 @@ class AudioResolutionRace {
     if (candidate != null) {
       final directStillRunning = _directOutstanding > 0 && !_graceElapsed;
       if (!directStillRunning) {
-        winnerLabel = 'video:${candidate.source}';
+        winnerLabel = _candidateLabel ?? candidate.source;
         _settle(candidate);
         return;
       }

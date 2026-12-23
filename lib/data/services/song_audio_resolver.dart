@@ -10,6 +10,7 @@ import 'audio_file_validator.dart';
 import 'audio_resolution_race.dart';
 import 'audio_url_guard.dart';
 import 'resolved_audio_info.dart';
+import 'source_memory.dart';
 
 export 'resolved_audio_info.dart';
 
@@ -207,16 +208,28 @@ class SongAudioResolver {
     // it, because the video id still needs the proxy. Losing lanes are ignored:
     // they neither cache nor report.
     final query = cleanArtist.isNotEmpty ? '$cleanTitle $cleanArtist' : cleanTitle;
+
+    // What this device has taught us: how long a video id waits, how much time
+    // a source that keeps losing deserves, and which lane to start first.
+    await SourceMemory.instance.ensureLoaded();
+    final defaults = <String, Duration>{
+      'albumaty': albumatyDeadline,
+      'soundcloud': soundCloudDeadline,
+      'innertube': innerTubeDeadline,
+      'youtube_search': youtubeSearchDeadline,
+    };
+    final plan = SourceMemory.instance.plan(defaultDeadlines: defaults);
+
     final race = AudioResolutionRace(
-      directGrace: directUrlGrace,
-      hardDeadline: raceHardDeadline,
+      directGrace: plan.directGrace,
+      hardDeadline: plan.hardDeadline,
       excludedVideoIds: excludedVideoIds,
     );
-    final winner = await race.run(<AudioResolutionLane>[
+    final lanes = <AudioResolutionLane>[
       AudioResolutionLane(
         label: 'albumaty',
         prefersDirect: true,
-        deadline: albumatyDeadline,
+        deadline: plan.deadlineFor('albumaty', albumatyDeadline),
         run: () async {
           final mp3 = await AlbumatyService.resolveSongMp3(cleanTitle, cleanArtist);
           if (mp3 == null || !AudioUrlGuard.isPlayable(mp3)) return null;
@@ -230,13 +243,13 @@ class SongAudioResolver {
       AudioResolutionLane(
         label: 'soundcloud',
         prefersDirect: true,
-        deadline: soundCloudDeadline,
+        deadline: plan.deadlineFor('soundcloud', soundCloudDeadline),
         run: () => _resolveSoundCloudTrack(cleanTitle, cleanArtist),
       ),
       AudioResolutionLane(
         label: 'innertube',
         prefersDirect: false,
-        deadline: innerTubeDeadline,
+        deadline: plan.deadlineFor('innertube', innerTubeDeadline),
         run: () async {
           final videoIdStr = await _searchYouTubeInnerTube(query);
           if (videoIdStr == null || videoIdStr.isEmpty) return null;
@@ -251,10 +264,40 @@ class SongAudioResolver {
       AudioResolutionLane(
         label: 'youtube_search',
         prefersDirect: false,
-        deadline: youtubeSearchDeadline,
+        deadline: plan.deadlineFor('youtube_search', youtubeSearchDeadline),
         run: () => _resolveFromYouTube(cleanTitle, cleanArtist, song.duration),
       ),
-    ]);
+    ];
+
+    // The lane that won last time goes on the wire first. It only buys a few
+    // milliseconds, but it costs nothing and it is the request most likely to
+    // be the answer.
+    final preferred = plan.preferredLabel;
+    if (preferred != null) {
+      final index = lanes.indexWhere((lane) => lane.label == preferred);
+      if (index > 0) {
+        final lane = lanes.removeAt(index);
+        lanes.insert(0, lane);
+      }
+    }
+
+    final stopwatch = Stopwatch()..start();
+    final winner = await race.run(lanes);
+    stopwatch.stop();
+
+    for (final label in race.timedOut) {
+      SourceMemory.instance.recordLoss(label);
+    }
+    for (final label in race.failed) {
+      SourceMemory.instance.recordLoss(label);
+    }
+    if (winner != null) {
+      SourceMemory.instance.recordWin(
+        race.winnerLabel ?? winner.source,
+        direct: winner.url.isNotEmpty,
+        elapsedMs: stopwatch.elapsedMilliseconds,
+      );
+    }
 
     if (winner != null) {
       debugPrint('🏁 "${song.title}" resolved by ${race.winnerLabel ?? winner.source} '
