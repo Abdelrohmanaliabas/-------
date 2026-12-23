@@ -37,6 +37,12 @@ void main() async {
       await JustAudioBackground.init(
         androidNotificationChannelId: 'com.mazikty.app.channel.audio',
         androidNotificationChannelName: 'مازيكتي للموسيقى',
+        androidNotificationChannelDescription: 'التحكم في التشغيل من شاشة القفل',
+        // A full-size cover in a notification is slow to decode and can be
+        // rejected outright; 512 is what the shade actually shows.
+        artDownscaleWidth: 512,
+        artDownscaleHeight: 512,
+        preloadArtwork: true,
         androidNotificationOngoing: false,
         androidStopForegroundOnPause: false,
         androidNotificationIcon: 'mipmap/ic_launcher',

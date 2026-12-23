@@ -8,6 +8,9 @@ import '../../domain/models/song.dart';
 import '../mock/sample_music_data.dart';
 import 'audio_streaming_proxy.dart';
 import 'download_service.dart';
+import 'media_item_factory.dart';
+import 'notification_permission.dart';
+import 'offline_store.dart';
 import 'listening_history_service.dart';
 import 'mood_engine.dart';
 import 'song_audio_resolver.dart';
@@ -18,6 +21,18 @@ class AudioPlayerService {
   /// Source of the last resolved stream (youtube, albumaty, soundcloud, local...).
   /// Recorded so the offline copy knows what it is saving.
   String _lastResolvedSource = 'stream';
+
+  /// The player holds a playlist, not a single source. That is what gives the
+  /// lock screen and the notification shade previous/next buttons at all: the
+  /// operating system only offers skip when the player has a sequence.
+  ///
+  /// The playlist starts at [_playlistBase] in [_queue] and currently holds
+  /// [_appended] items, so playlist item j is queue item
+  /// `_playlistBase + j`. Tracks are appended just ahead of playback, which is
+  /// also how the radio continuation keeps the shade supplied.
+  int _playlistBase = 0;
+  int _appended = 0;
+  bool _appending = false;
 
   /// When the queue ends, keep going with something from the same artist or the
   /// same family of music instead of stopping or jumping to something unrelated.
@@ -113,6 +128,24 @@ class AudioPlayerService {
           unawaited(_continueWithRadio());
         }
       }
+    });
+
+    // The player advances the playlist itself, so this is where the app learns
+    // which track is actually playing - including when the notification's next
+    // button did it.
+    _player.currentIndexStream.listen((playlistIndex) {
+      if (playlistIndex == null) return;
+      final queueIndex = _playlistBase + playlistIndex;
+      if (queueIndex == _currentIndex) return;
+      if (queueIndex < 0 || queueIndex >= _queue.length) return;
+      _currentIndex = queueIndex;
+      final song = _queue[queueIndex];
+      _currentSongController.add(song);
+      _queueController.add(_queue);
+      ListeningHistoryService.recordSongPlayed(song);
+      unawaited(NotificationPermission.ensureWhenPlaying());
+      unawaited(DownloadService().autoSavePlayed(song, source: _lastResolvedSource));
+      unawaited(_ensureAhead());
     });
 
     _player.positionStream.listen((pos) {
@@ -252,21 +285,17 @@ class AudioPlayerService {
     );
   }
 
+  /// Metadata for the lock screen and the notification shade. The saved cover is
+  /// preferred so the artwork survives losing the network.
   MediaItem _buildMediaItem(Song song) {
-    return MediaItem(
-      id: song.id,
-      album: song.album,
-      title: song.title,
-      artist: song.artist,
-      artUri: Uri.tryParse(song.artworkUrl),
-      duration: song.duration,
-      playable: true,
-      displayTitle: song.title,
-      displaySubtitle: song.artist,
-      displayDescription: song.album,
+    return MediaItemFactory.forSong(
+      song,
+      localArtworkPath: OfflineStore.instance.cachedArtworkPathSync(song.id),
     );
   }
 
+  /// Starts the current queue position as a one-item playlist, then keeps that
+  /// playlist fed just ahead of playback.
   Future<void> _loadAndPlayCurrentSong() async {
     if (_currentIndex < 0 || _currentIndex >= _queue.length) return;
     final song = _queue[_currentIndex];
@@ -279,14 +308,20 @@ class AudioPlayerService {
 
     try {
       final source = await _createAudioSource(song, isFallback: false);
-      await _player.setAudioSource(source, initialPosition: Duration.zero);
+      _playlistBase = _currentIndex;
+      _appended = 1;
+      await _player.setAudioSources([source], initialPosition: Duration.zero);
       await _player.play();
+
+      // The first track he plays is the moment to ask for the notification
+      // permission: the controls he is about to need.
+      unawaited(NotificationPermission.ensureWhenPlaying());
 
       // Every track he actually plays is kept on the device, so the songs in his
       // ears today are the ones that work with no network tomorrow.
       unawaited(DownloadService().autoSavePlayed(song, source: _lastResolvedSource));
 
-      // Preload next track quietly in background so next click is instant
+      unawaited(_ensureAhead());
       _preloadNextSong();
     } catch (e) {
       if (e.toString().contains('interrupted') || e.toString().contains('abort')) {
@@ -307,8 +342,11 @@ class AudioPlayerService {
       }
       try {
         final fallbackSource = await _createAudioSource(song, isFallback: true);
-        await _player.setAudioSource(fallbackSource, initialPosition: Duration.zero);
+        _playlistBase = _currentIndex;
+        _appended = 1;
+        await _player.setAudioSources([fallbackSource], initialPosition: Duration.zero);
         await _player.play();
+        unawaited(_ensureAhead());
         _preloadNextSong();
       } catch (fallbackErr) {
         if (fallbackErr.toString().contains('interrupted') ||
@@ -317,6 +355,34 @@ class AudioPlayerService {
         }
         debugPrint('Fallback also failed for "${song.title}": $fallbackErr');
       }
+    }
+  }
+
+  /// Appends the next queue track to the playlist before it is needed, so the
+  /// player can advance on its own and the notification has a next button.
+  ///
+  /// One track of runway, and guarded: resolving is a network round trip, and
+  /// two overlapping runs would append the same track twice.
+  Future<void> _ensureAhead() async {
+    if (_appending) return;
+    _appending = true;
+    try {
+      while (true) {
+        final nextQueueIndex = _playlistBase + _appended;
+        if (_currentIndex < 0) return;
+        if (nextQueueIndex >= _queue.length) return;
+        if (nextQueueIndex > _currentIndex + 1) return;
+        final nextSong = _queue[nextQueueIndex];
+        final source = await _createAudioSource(nextSong);
+        if (_playlistBase + _appended != nextQueueIndex) return;
+        await _player.addAudioSource(source);
+        _appended++;
+        if (nextQueueIndex > _currentIndex) return;
+      }
+    } catch (e) {
+      debugPrint('Preparing the next track failed: $e');
+    } finally {
+      _appending = false;
     }
   }
 
@@ -388,21 +454,31 @@ class AudioPlayerService {
 
   Future<void> skipToNext() async {
     if (_queue.isEmpty) return;
-    int nextIdx;
-    if (_currentIndex < _queue.length - 1) {
-      nextIdx = _currentIndex + 1;
-    } else if (_player.loopMode == LoopMode.all) {
-      nextIdx = 0;
-    } else {
+    // Already in the playlist: let the player move, so the notification, the
+    // lock screen and the app all stay on the same track.
+    if (_currentIndex + 1 < _playlistBase + _appended) {
+      await _player.seekToNext();
       return;
     }
-    await skipToIndex(nextIdx);
+    if (_currentIndex < _queue.length - 1) {
+      await skipToIndex(_currentIndex + 1);
+      return;
+    }
+    if (_player.loopMode == LoopMode.all) {
+      await skipToIndex(0);
+      return;
+    }
+    await _continueWithRadio();
   }
 
   Future<void> skipToPrevious() async {
     if (_queue.isEmpty) return;
     if (_player.position.inSeconds > 3) {
       await _player.seek(Duration.zero);
+      return;
+    }
+    if (_currentIndex - 1 >= _playlistBase) {
+      await _player.seekToPrevious();
       return;
     }
     int prevIdx;
@@ -454,12 +530,35 @@ class AudioPlayerService {
   Future<void> setVolume(double val) async => _player.setVolume(val.clamp(0.0, 1.0));
 
   void setQueue(List<Song> newQueue, {int? currentIndex}) {
+    final playingId = currentSong?.id;
     _queue = List.from(newQueue);
     AudioStreamingProxy.registerSongs(_queue);
-    if (currentIndex != null && currentIndex >= 0 && currentIndex < _queue.length) {
+    final found = playingId == null ? -1 : _queue.indexWhere((s) => s.id == playingId);
+    if (found >= 0) {
+      _currentIndex = found;
+    } else if (currentIndex != null && currentIndex >= 0 && currentIndex < _queue.length) {
       _currentIndex = currentIndex;
     }
     _queueController.add(_queue);
+    // The playlist has to mirror the queue it now belongs to: keep the track
+    // that is playing and drop the rest, then let the runway refill from the new
+    // queue. Removing items ahead of the current one does not interrupt it.
+    _playlistBase = _currentIndex;
+    unawaited(_trimPlaylistToCurrent());
+  }
+
+  /// Drops every playlist item after the one playing, so the playlist can be
+  /// refilled from a queue that has just changed underneath it.
+  Future<void> _trimPlaylistToCurrent() async {
+    while (_appended > 1) {
+      try {
+        await _player.removeAudioSourceAt(_appended - 1);
+      } catch (_) {
+        break;
+      }
+      _appended--;
+    }
+    await _ensureAhead();
   }
 
   void addToQueue(Song song) {
@@ -471,13 +570,22 @@ class AudioPlayerService {
         tag: _buildMediaItem(song),
       ),
     );
+    // It went into the playlist, so the bookkeeping has to count it - otherwise
+    // the runway would append the same track a second time.
+    if (_queue.length - 1 == _playlistBase + _appended) {
+      _appended++;
+    }
     _queueController.add(_queue);
   }
 
   void removeFromQueue(int index) {
     if (index >= 0 && index < _queue.length) {
       _queue.removeAt(index);
-      _player.removeAudioSourceAt(index);
+      final playlistIndex = index - _playlistBase;
+      if (playlistIndex >= 0 && playlistIndex < _appended) {
+        _player.removeAudioSourceAt(playlistIndex);
+        _appended--;
+      }
       if (_currentIndex >= _queue.length) {
         _currentIndex = _queue.length - 1;
       }
@@ -530,11 +638,15 @@ class AudioPlayerService {
         limit: 10,
       );
       if (next.isEmpty) return;
+      final firstNewIndex = _queue.length;
       for (final song in next) {
         if (!_queue.any((s) => s.id == song.id)) _queue.add(song);
       }
       _queueController.add(_queue);
-      await skipToIndex(_queue.length - next.length);
+      if (_queue.length == firstNewIndex) return;
+      // Hand the new track to the playlist and play it. It becomes the next
+      // item in the shade too, so the controls never point at a finished track.
+      await skipToIndex(firstNewIndex);
     } catch (e) {
       debugPrint('Radio continuation failed: $e');
     } finally {

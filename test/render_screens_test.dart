@@ -4,8 +4,10 @@
 // Run with:  flutter test test/render_screens_test.dart --update-goldens
 // Output:    test/renders/<screen>_<size>.png
 import 'dart:io';
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -25,6 +27,8 @@ import 'package:mazikty/presentation/screens/downloads/downloads_screen.dart';
 import 'package:mazikty/presentation/screens/favorites/favorites_screen.dart';
 import 'package:mazikty/presentation/screens/home/home_screen.dart';
 import 'package:mazikty/presentation/screens/library/library_screen.dart';
+import 'package:mazikty/presentation/screens/player/player_view.dart';
+import 'package:mazikty/presentation/providers/audio_player_provider.dart';
 import 'package:mazikty/presentation/screens/search/search_screen.dart';
 import 'package:mazikty/presentation/providers/search_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -162,6 +166,19 @@ Future<void> _loadCairo() async {
   }
 }
 
+/// Rasterising needs the real event loop, so it runs inside runAsync.
+Future<void> _writePng(WidgetTester tester, GlobalKey key, String name) async {
+  final boundary = key.currentContext!.findRenderObject() as RenderRepaintBoundary;
+  await tester.runAsync(() async {
+    final image = await boundary.toImage(pixelRatio: 2.0);
+    final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
+    final directory = Directory('test/renders');
+    if (!directory.existsSync()) directory.createSync(recursive: true);
+    File('${directory.path}/$name.png').writeAsBytesSync(bytes!.buffer.asUint8List());
+    image.dispose();
+  });
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -186,14 +203,29 @@ void main() {
     ];
   });
 
-  Future<void> shot(WidgetTester tester, String name, Widget screen,
-      {Size logical = const Size(360, 800), double textScale = 1.0}) async {
-    await _pump(tester, _app(screen, overrides: overrides),
-        logical: logical, textScale: textScale);
-    await expectLater(
-      find.byType(MaterialApp),
-      matchesGoldenFile('renders/${name}_${logical.width.toInt()}x${logical.height.toInt()}'
-          '${textScale == 1.0 ? '' : '_text${textScale.toStringAsFixed(1)}'}.png'),
+  /// Renders the widget and writes the PNG itself. A golden comparison would
+  /// fail on any machine that has not run --update-goldens first, and the
+  /// renders are evidence for a person to look at, not a pixel regression test.
+  Future<void> shot(
+    WidgetTester tester,
+    String name,
+    Widget screen, {
+    Size logical = const Size(360, 800),
+    double textScale = 1.0,
+  }) async {
+    final key = GlobalKey();
+    await _pump(
+      tester,
+      RepaintBoundary(key: key, child: _app(screen, overrides: overrides)),
+      logical: logical,
+      textScale: textScale,
+    );
+    await tester.pump(const Duration(milliseconds: 120));
+    await _writePng(
+      tester,
+      key,
+      '${name}_${logical.width.toInt()}x${logical.height.toInt()}'
+      '${textScale == 1.0 ? '' : '_text${textScale.toStringAsFixed(1)}'}',
     );
   }
 
@@ -217,18 +249,57 @@ void main() {
     final container = ProviderContainer(overrides: overrides);
     container.read(searchQueryProvider.notifier).state = 'عمرو دياب';
     addTearDown(container.dispose);
+    final key = GlobalKey();
     await _pump(
       tester,
-      UncontrolledProviderScope(
-        container: container,
-        child: _app(const SearchScreen(), overrides: const []),
+      RepaintBoundary(
+        key: key,
+        child: UncontrolledProviderScope(
+          container: container,
+          child: _app(const SearchScreen(), overrides: const []),
+        ),
       ),
     );
     await tester.pump(const Duration(milliseconds: 400));
-    await expectLater(
-      find.byType(MaterialApp),
-      matchesGoldenFile('renders/search_360x800.png'),
+    await _writePng(tester, key, 'search_360x800');
+  });
+
+  testWidgets('player', (tester) async {
+    final song = SampleMusicData.songs.first;
+    final state = PlayerStateData(
+      currentSong: song,
+      isPlaying: true,
+      position: const Duration(seconds: 71),
+      duration: const Duration(minutes: 4, seconds: 12),
+      queue: SampleMusicData.songs.take(6).toList(),
+      currentIndex: 0,
     );
+    final view = PlayerView(
+      state: state,
+      song: song,
+      isFavorite: true,
+      isDownloaded: false,
+      isVideoMode: false,
+      isLiked: false,
+      isDisliked: false,
+      onClose: () {},
+      onToggleMode: (_) {},
+      onMenu: () {},
+      onLike: () {},
+      onDislike: () {},
+      onComments: () {},
+      onSave: () {},
+      onDownload: () {},
+      onQueue: () {},
+      onShuffle: () {},
+      onPrevious: () {},
+      onPlayPause: () {},
+      onNext: () {},
+      onRepeat: () {},
+      onSeek: (_) {},
+      onDragChanged: (_) {},
+    );
+    await shot(tester, 'player', view);
   });
 
   testWidgets('overflow check at 360x800 and 1.3x text scale', (tester) async {

@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -317,6 +318,34 @@ class OfflineStore {
     return null;
   }
 
+  /// The saved cover for a track, if one was cached. Used by the notification so
+  /// the artwork still appears with no connection.
+  String? cachedArtworkPathSync(String songId) {
+    final dir = _dir;
+    if (dir == null) return null;
+    final file = File('${dir.path}/art/${ArabicText.slug(songId)}.jpg');
+    return file.existsSync() ? file.path : null;
+  }
+
+  /// Best effort: a cover that fails to download must never fail the save.
+  Future<String?> _cacheArtwork(Song song, Directory dir) async {
+    final url = song.artworkUrl.trim();
+    if (!url.startsWith('http')) return null;
+    final target = File('${dir.path}/art/${ArabicText.slug(song.id)}.jpg');
+    try {
+      if (await target.exists() && await target.length() > 1024) return target.path;
+      final response = await http.get(Uri.parse(url)).timeout(const Duration(seconds: 6));
+      if (response.statusCode == 200 && response.bodyBytes.length > 1024) {
+        await target.parent.create(recursive: true);
+        await target.writeAsBytes(response.bodyBytes);
+        return target.path;
+      }
+    } catch (e) {
+      debugPrint('OfflineStore artwork cache failed for "${song.title}": $e');
+    }
+    return null;
+  }
+
   Future<int> totalBytes() async {
     await ensureLoaded();
     return _entries.values.fold<int>(0, (sum, e) => sum + e.bytes);
@@ -417,6 +446,7 @@ class OfflineStore {
       );
       await _persist();
       await enforceQuota(keep: song.id);
+      await _cacheArtwork(saved, dir);
       return saved;
     } on FileSystemException catch (e) {
       // Out of space: make room once and try again.
