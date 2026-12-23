@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:mazikty/core/constants/app_typography.dart';
 import 'package:mazikty/presentation/screens/home/home_screen.dart';

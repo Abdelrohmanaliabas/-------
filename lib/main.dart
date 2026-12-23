@@ -1,8 +1,10 @@
 import 'dart:io';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
+import 'package:cupertino_ui/cupertino_ui.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter_localizations/flutter_localizations.dart';
+import 'package:flutter_localizations/flutter_localizations.dart'
+    hide GlobalMaterialLocalizations, GlobalCupertinoLocalizations;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:just_audio_background/just_audio_background.dart';
 import 'package:window_manager/window_manager.dart';
@@ -106,7 +108,13 @@ class MaziktyApp extends StatelessWidget {
       builder: (context, child) {
         return Directionality(
           textDirection: TextDirection.rtl,
-          child: child ?? const SizedBox.shrink(),
+          // Third-party widgets still read the legacy theme and the legacy
+          // localizations; the bridge maps the material_ui theme onto them so
+          // cached_network_image placeholders and the rest keep their styling.
+          // ignore: deprecated_member_use
+          child: MaterialUiCompatibilityBridge(
+            child: child ?? const SizedBox.shrink(),
+          ),
         );
       },
       home: const MainScaffoldScreen(),

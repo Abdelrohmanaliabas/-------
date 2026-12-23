@@ -11,6 +11,10 @@ import '../../core/utils/arabic_text.dart';
 import '../../domain/models/song.dart';
 import 'song_audio_resolver.dart';
 
+// The lint wants initialising formals, which would rename these public
+// constructor parameters. The names are the API, so it is suppressed here.
+// ignore_for_file: prefer_initializing_formals
+
 /// Minimal persistence surface so the offline store can be exercised in tests
 /// without the shared_preferences plugin.
 abstract class KeyValueStore {

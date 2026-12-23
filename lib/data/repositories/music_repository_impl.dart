@@ -8,6 +8,10 @@ import '../../domain/repositories/favorites_repository.dart';
 import '../services/listening_history_service.dart';
 import '../services/music_api_service.dart';
 
+// The lint wants initialising formals, which would rename these public
+// constructor parameters. The names are the API, so it is suppressed here.
+// ignore_for_file: prefer_initializing_formals
+
 class MusicRepositoryImpl implements MusicRepository {
   final MusicApiService _apiService;
   final FavoritesRepository _favoritesRepository;

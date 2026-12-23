@@ -5,6 +5,10 @@ import '../../data/services/audio_player_service.dart';
 import '../../domain/models/song.dart';
 import 'service_providers.dart';
 
+// The lint wants initialising formals, which would rename these public
+// constructor parameters. The names are the API, so it is suppressed here.
+// ignore_for_file: prefer_initializing_formals
+
 class PlayerStateData {
   final Song? currentSong;
   final bool isPlaying;
