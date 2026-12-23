@@ -7,6 +7,7 @@ import 'package:mazikty/domain/models/song.dart';
 import 'package:mazikty/presentation/providers/audio_player_provider.dart';
 import 'package:mazikty/core/constants/app_typography.dart';
 import 'package:mazikty/presentation/providers/music_providers.dart';
+import 'package:mazikty/presentation/widgets/artwork_image.dart';
 
 class HomeScreen extends ConsumerStatefulWidget {
   final VoidCallback? onSearchTap;
@@ -527,15 +528,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
           child: Stack(
             fit: StackFit.expand,
             children: [
-              CachedNetworkImage(
-                imageUrl: song.artworkUrl,
-                fit: BoxFit.cover,
-                placeholder: (context, url) => Container(color: const Color(0xFF282828)),
-                errorWidget: (context, url, error) => Container(
-                  color: const Color(0xFF282828),
-                  child: const Icon(Icons.music_note, color: Colors.white54),
-                ),
-              ),
+              // Every track gets its own colour while the cover loads, on error
+              // and offline, instead of the same grey tile nine times over.
+              ArtworkImage(song: song, borderRadius: 10, fit: BoxFit.cover),
               Container(
                 decoration: const BoxDecoration(
                   gradient: LinearGradient(
@@ -697,23 +692,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             // Artwork (rounded 48x48)
             ClipRRect(
               borderRadius: BorderRadius.circular(6),
-              child: CachedNetworkImage(
-                imageUrl: song.artworkUrl,
+              child: SizedBox(
                 width: 48,
                 height: 48,
-                fit: BoxFit.cover,
-                placeholder: (context, url) => Container(
-                  width: 48,
-                  height: 48,
-                  color: const Color(0xFF242424),
-                  child: const Icon(Icons.music_note, color: Colors.white24, size: 22),
-                ),
-                errorWidget: (context, url, error) => Container(
-                  width: 48,
-                  height: 48,
-                  color: const Color(0xFF242424),
-                  child: const Icon(Icons.music_note, color: Colors.white24, size: 22),
-                ),
+                child: ArtworkImage(song: song, borderRadius: 6, fit: BoxFit.cover),
               ),
             ),
             const SizedBox(width: 12),
@@ -775,11 +757,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
               ListTile(
                 leading: ClipRRect(
                   borderRadius: BorderRadius.circular(4),
-                  child: CachedNetworkImage(
-                    imageUrl: song.artworkUrl,
+                  child: SizedBox(
                     width: 44,
                     height: 44,
-                    fit: BoxFit.cover,
+                    child: ArtworkImage(song: song, borderRadius: 4, fit: BoxFit.cover),
                   ),
                 ),
                 title: Text(song.title, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
