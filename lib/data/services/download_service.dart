@@ -21,50 +21,6 @@ class DownloadService {
 
   /// Path of a saved copy of [song], or null when there is none.
   static Future<String?> findOfflinePathForSong(Song song) async {
-<<<<<<< HEAD
-    try {
-      bool isValidAudioFile(String path) {
-        final f = File(path);
-        if (!f.existsSync()) return false;
-        // Purge invalid/empty 0-byte files
-        if (f.lengthSync() < 10240) {
-          try {
-            f.deleteSync();
-          } catch (_) {}
-          return false;
-        }
-        return true;
-      }
-
-      // 1. Explicit localFilePath
-      if (song.localFilePath != null &&
-          song.localFilePath!.isNotEmpty &&
-          isValidAudioFile(song.localFilePath!)) {
-        return song.localFilePath;
-      }
-
-      final docsDir = await getApplicationDocumentsDirectory();
-      final offlineDir = Directory('${docsDir.path}/mazikty_offline');
-      if (!await offlineDir.exists()) return null;
-
-      // 2. By sanitized song ID
-      final idSanitized = song.id.replaceAll(RegExp(r'[^\w\s]+'), '_');
-      final idPath = '${offlineDir.path}/$idSanitized.mp3';
-      if (isValidAudioFile(idPath)) return idPath;
-
-      // 3. By sanitized title & artist
-      final titleArtist = '${song.title}_${song.artist}'.replaceAll(RegExp(r'[^\w\s\u0600-\u06FF]+'), '_').trim();
-      final titleArtistPath = '${offlineDir.path}/$titleArtist.mp3';
-      if (isValidAudioFile(titleArtistPath)) return titleArtistPath;
-
-      // 4. By sanitized title alone
-      final titleOnly = song.title.replaceAll(RegExp(r'[^\w\s\u0600-\u06FF]+'), '_').trim();
-      final titlePath = '${offlineDir.path}/$titleOnly.mp3';
-      if (isValidAudioFile(titlePath)) return titlePath;
-    } catch (_) {}
-
-    return null;
-=======
     if (song.localFilePath != null &&
         song.localFilePath!.isNotEmpty &&
         await _exists(song.localFilePath!)) {
@@ -74,34 +30,13 @@ class DownloadService {
     final indexed = await store.pathFor(song.id);
     if (indexed != null) return indexed;
     return store.legacyPathFor(song);
->>>>>>> 49df329666dad3a210d29c88f7fe34533c6ae250
   }
 
   static Future<bool> _exists(String path) async {
     try {
-<<<<<<< HEAD
-      final List<dynamic> list = jsonDecode(jsonString);
-      final songs = list.map((item) => Song.fromJson(item as Map<String, dynamic>)).toList();
-
-      // Verify files still exist on disk and have valid size (>10KB)
-      final validSongs = <Song>[];
-      for (final song in songs) {
-        if (song.localFilePath != null) {
-          final f = File(song.localFilePath!);
-          if (f.existsSync() && f.lengthSync() > 10240) {
-            validSongs.add(song.copyWith(isDownloaded: true));
-          }
-        }
-      }
-      return validSongs;
-    } catch (e) {
-      debugPrint('Error parsing downloaded songs: $e');
-      return [];
-=======
       return File(path).existsSync();
     } catch (_) {
       return false;
->>>>>>> 49df329666dad3a210d29c88f7fe34533c6ae250
     }
   }
 
