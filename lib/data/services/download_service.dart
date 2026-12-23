@@ -15,94 +15,45 @@ class DownloadService {
 
   final OfflineStore _store;
 
+  /// Anything smaller than this is an error page or a half-written file, not
+  /// audio. It is deleted on sight so a bad file cannot poison playback.
+  static const int minimumAudioBytes = 10 * 1024;
+
   Stream<Map<String, double>> get progressStream => _store.progressStream;
   Map<String, double> get currentProgress => _store.currentProgress;
   int get quotaBytes => _store.quotaBytes;
 
-  /// Path of a saved copy of [song], or null when there is none.
-  static Future<String?> findOfflinePathForSong(Song song) async {
-<<<<<<< HEAD
+  static bool _isUsableAudioFile(String path) {
     try {
-      bool isValidAudioFile(String path) {
-        final f = File(path);
-        if (!f.existsSync()) return false;
-        // Purge invalid/empty 0-byte files
-        if (f.lengthSync() < 10240) {
-          try {
-            f.deleteSync();
-          } catch (_) {}
-          return false;
-        }
-        return true;
+      final file = File(path);
+      if (!file.existsSync()) return false;
+      if (file.lengthSync() < minimumAudioBytes) {
+        try {
+          file.deleteSync();
+        } catch (_) {}
+        return false;
       }
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
 
-      // 1. Explicit localFilePath
-      if (song.localFilePath != null &&
-          song.localFilePath!.isNotEmpty &&
-          isValidAudioFile(song.localFilePath!)) {
-        return song.localFilePath;
-      }
-
-      final docsDir = await getApplicationDocumentsDirectory();
-      final offlineDir = Directory('${docsDir.path}/mazikty_offline');
-      if (!await offlineDir.exists()) return null;
-
-      // 2. By sanitized song ID
-      final idSanitized = song.id.replaceAll(RegExp(r'[^\w\s]+'), '_');
-      final idPath = '${offlineDir.path}/$idSanitized.mp3';
-      if (isValidAudioFile(idPath)) return idPath;
-
-      // 3. By sanitized title & artist
-      final titleArtist = '${song.title}_${song.artist}'.replaceAll(RegExp(r'[^\w\s\u0600-\u06FF]+'), '_').trim();
-      final titleArtistPath = '${offlineDir.path}/$titleArtist.mp3';
-      if (isValidAudioFile(titleArtistPath)) return titleArtistPath;
-
-      // 4. By sanitized title alone
-      final titleOnly = song.title.replaceAll(RegExp(r'[^\w\s\u0600-\u06FF]+'), '_').trim();
-      final titlePath = '${offlineDir.path}/$titleOnly.mp3';
-      if (isValidAudioFile(titlePath)) return titlePath;
-    } catch (_) {}
-
-    return null;
-=======
-    if (song.localFilePath != null &&
-        song.localFilePath!.isNotEmpty &&
-        await _exists(song.localFilePath!)) {
-      return song.localFilePath;
+  /// Path of a saved copy of [song], or null when there is none.
+  ///
+  /// Order: the path already on the song, then the offline index by song id,
+  /// then a file saved under the old naming scheme.
+  static Future<String?> findOfflinePathForSong(Song song) async {
+    final explicit = song.localFilePath;
+    if (explicit != null && explicit.isNotEmpty && _isUsableAudioFile(explicit)) {
+      return explicit;
     }
     final store = OfflineStore.instance;
     final indexed = await store.pathFor(song.id);
-    if (indexed != null) return indexed;
-    return store.legacyPathFor(song);
->>>>>>> 49df329666dad3a210d29c88f7fe34533c6ae250
-  }
-
-  static Future<bool> _exists(String path) async {
-    try {
-<<<<<<< HEAD
-      final List<dynamic> list = jsonDecode(jsonString);
-      final songs = list.map((item) => Song.fromJson(item as Map<String, dynamic>)).toList();
-
-      // Verify files still exist on disk and have valid size (>10KB)
-      final validSongs = <Song>[];
-      for (final song in songs) {
-        if (song.localFilePath != null) {
-          final f = File(song.localFilePath!);
-          if (f.existsSync() && f.lengthSync() > 10240) {
-            validSongs.add(song.copyWith(isDownloaded: true));
-          }
-        }
-      }
-      return validSongs;
-    } catch (e) {
-      debugPrint('Error parsing downloaded songs: $e');
-      return [];
-=======
-      return File(path).existsSync();
-    } catch (_) {
-      return false;
->>>>>>> 49df329666dad3a210d29c88f7fe34533c6ae250
-    }
+    if (indexed != null && _isUsableAudioFile(indexed)) return indexed;
+    final legacy = await store.legacyPathFor(song);
+    if (legacy != null && _isUsableAudioFile(legacy)) return legacy;
+    return null;
   }
 
   Future<List<Song>> getDownloadedSongs() => _store.songs();
