@@ -10,6 +10,9 @@ class AppTheme {
     return ThemeData(
       useMaterial3: true,
       brightness: Brightness.dark,
+      // One Arabic family everywhere: text that does not ask for a style still
+      // renders in Cairo instead of whatever the platform picks.
+      fontFamily: AppTypography.family,
       scaffoldBackgroundColor: AppColors.background,
       primaryColor: AppColors.primary,
       colorScheme: const ColorScheme.dark(

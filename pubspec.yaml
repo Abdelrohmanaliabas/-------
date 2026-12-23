@@ -77,6 +77,21 @@ flutter:
   assets:
     - assets/images/
 
+  # Cairo is bundled rather than fetched at runtime: the app has to work with no
+  # network at all, and a font fetched over the network is a blank first frame
+  # when there is none.
+  fonts:
+    - family: Cairo
+      fonts:
+        - asset: assets/fonts/Cairo-Regular.ttf
+          weight: 400
+        - asset: assets/fonts/Cairo-SemiBold.ttf
+          weight: 600
+        - asset: assets/fonts/Cairo-Bold.ttf
+          weight: 700
+        - asset: assets/fonts/Cairo-Black.ttf
+          weight: 900
+
 
   # An image asset can refer to one or more resolution-specific "variants", see
   # https://flutter.dev/to/resolution-aware-images

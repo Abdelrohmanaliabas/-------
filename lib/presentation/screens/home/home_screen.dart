@@ -5,6 +5,7 @@ import 'package:mazikty/data/mock/liked_music_data.dart';
 import 'package:mazikty/data/mock/sample_music_data.dart';
 import 'package:mazikty/domain/models/song.dart';
 import 'package:mazikty/presentation/providers/audio_player_provider.dart';
+import 'package:mazikty/core/constants/app_typography.dart';
 import 'package:mazikty/presentation/providers/music_providers.dart';
 
 class HomeScreen extends ConsumerStatefulWidget {
@@ -245,14 +246,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      const Text(
-                        'التشغيل السريع',
-                        style: TextStyle(
-                          color: Colors.white,
-                          fontSize: 22,
-                          fontWeight: FontWeight.bold,
-                        ),
-                      ),
+                      Text('التشغيل السريع', style: AppTypography.titleLarge),
                       const SizedBox(height: 12),
 
                       // Responsive Quick Play Grid PageView
@@ -320,14 +314,15 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                   child: Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
-                      const Text(
-                        'اختيارات سريعة',
-                        style: TextStyle(
-                          color: Colors.white,
-                          fontSize: 20,
-                          fontWeight: FontWeight.bold,
+                      Flexible(
+                        child: Text(
+                          'اختيارات سريعة',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: AppTypography.titleLarge,
                         ),
                       ),
+                      const SizedBox(width: 8),
                       // "تشغيل الكل" pill button
                       GestureDetector(
                         onTap: () {
