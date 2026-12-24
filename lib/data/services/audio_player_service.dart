@@ -17,6 +17,7 @@ import 'notification_permission.dart';
 import 'offline_store.dart';
 import 'listening_history_service.dart';
 import 'mood_engine.dart';
+import 'playback_auto_save.dart';
 import 'playback_source_policy.dart';
 import 'song_audio_resolver.dart';
 
@@ -55,13 +56,8 @@ class AudioPlayerService {
   /// to hear, on the same connection.
   static const Duration warmAheadDelay = Duration(milliseconds: 1200);
 
-  /// A track is only kept for offline once it has actually been listened to.
-  /// Starting the download at second zero spent his bandwidth on tracks he
-  /// skipped, and took it from the track that was still loading.
-  static const int autoSaveAfterSeconds = 5;
-
   Timer? _warmTimer;
-  StreamSubscription<Duration>? _autoSaveSubscription;
+  PlaybackAutoSave? _autoSave;
 
   /// A track that cannot be played must fail, not retry forever.
   static final PlaybackAttemptTracker _attempts = PlaybackAttemptTracker();
@@ -277,10 +273,14 @@ class AudioPlayerService {
     final videoId = choice.videoId!;
     await AudioStreamingProxy.ensureStarted();
     _lastProxiedVideoId = videoId;
-    // Warm the manifest and the byte cache in the background. Waiting for this
-    // before handing the URL over added a whole manifest round trip to silence;
-    // the proxy fetches the same manifest itself if the player gets there first.
-    unawaited(AudioStreamingProxy.preloadStream(videoId));
+    // Warm the manifest in the background: the proxy then answers the player's
+    // first request without paying for it, and the manifest fetch is shared if
+    // the player gets there first.
+    //
+    // Manifest only. Starting the byte cache here downloaded the whole track a
+    // second time - once for the cache, once for the offline save - so the full
+    // audio is now fetched only by the offline save, after he has listened.
+    unawaited(AudioStreamingProxy.warmManifest(videoId));
     final playbackUrl = AudioUrlGuard.requirePlayable(
       AudioStreamingProxy.getStreamUrl(videoId),
       origin: 'local streaming proxy',
@@ -440,13 +440,12 @@ class AudioPlayerService {
   /// Starts the offline copy once the track has been listened to for a few
   /// seconds, not at second zero.
   void _scheduleAutoSave(Song song, String source) {
-    _autoSaveSubscription?.cancel();
-    _autoSaveSubscription = _player.positionStream.listen((position) {
-      if (position.inSeconds < autoSaveAfterSeconds) return;
-      _autoSaveSubscription?.cancel();
-      _autoSaveSubscription = null;
-      unawaited(DownloadService().autoSavePlayed(song, source: source));
-    });
+    unawaited(_autoSave?.cancel());
+    final trigger = PlaybackAutoSave(
+      onReady: () => unawaited(DownloadService().autoSavePlayed(song, source: source)),
+    );
+    _autoSave = trigger;
+    trigger.watch(_player.positionStream);
   }
 
   Future<void> playSong(Song song, {List<Song>? playlist}) async {
@@ -711,7 +710,7 @@ class AudioPlayerService {
 
   Future<void> dispose() async {
     _warmTimer?.cancel();
-    await _autoSaveSubscription?.cancel();
+    await _autoSave?.cancel();
     await _errorController.close();
     await _player.dispose();
     await _currentSongController.close();

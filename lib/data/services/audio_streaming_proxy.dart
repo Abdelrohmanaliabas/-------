@@ -149,7 +149,26 @@ class AudioStreamingProxy {
     }
   }
 
-  /// Pre-fetches and caches the best audio stream info for a video.
+  /// Resolves the stream manifest for a video and holds the URL, without
+  /// requesting a single byte of audio.
+  ///
+  /// This is what a prefetch is allowed to do. The manifest is the thing that
+  /// costs a round trip when playback starts; the body is the track itself, and
+  /// pulling that ahead of a play is spending his data on a song he may never
+  /// reach.
+  static Future<bool> warmManifest(String videoId) async {
+    final stream = await _manifestFor(videoId);
+    if (stream == null) return false;
+    debugPrint('🔥 Manifest warmed for $videoId (no audio bytes requested)');
+    return true;
+  }
+
+  /// Pre-fetches the best audio stream info for a video **and** starts the
+  /// background byte cache, which downloads the whole track.
+  ///
+  /// Playback no longer calls this: the offline save is the one path allowed to
+  /// fetch a whole track, and running both downloaded the same audio twice. Use
+  /// [warmManifest] when all you want is a head start.
   static Future<bool> preloadStream(String videoId) async {
     try {
       final cacheDir = await _getCacheDirectory();
@@ -302,10 +321,16 @@ class AudioStreamingProxy {
     await req.response.close();
   }
 
+  /// How many times the background byte cache has been started. Tests use it to
+  /// prove that a prefetch never transfers a track.
+  @visibleForTesting
+  static int byteCacheStarts = 0;
+
   static Future<File?> _ensureCached(String videoId, AudioOnlyStreamInfo bestStream) {
     if (_activeCachingTasks.containsKey(videoId)) {
       return _activeCachingTasks[videoId]!;
     }
+    byteCacheStarts++;
 
     final completer = Completer<File?>();
     _activeCachingTasks[videoId] = completer.future;

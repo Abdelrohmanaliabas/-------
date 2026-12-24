@@ -11,25 +11,42 @@ import 'song_audio_resolver.dart';
 /// Warms the track that comes next, so pressing Next is not the moment the app
 /// starts looking for audio.
 ///
-/// Two things are warmed, and they are deliberately different:
+/// The win being bought here is the resolution: which source answers for this
+/// track, and the URL it gave back. That is the half second or more the race
+/// costs, and it is free to keep in memory.
 ///
-///  * the resolution itself - which source wins for this track, and the URL it
-///    gave back. That is the half second or more the race costs, and it is free
-///    to keep in memory.
-///  * the first bytes of that URL. For a YouTube id this is the proxy's manifest
-///    plus its byte cache, which the offline save fills anyway. For a direct URL
-///    it is a short ranged request, [warmBytes] at most, which warms DNS, TLS
-///    and the CDN edge.
+/// What it deliberately does not do is pull the next track's audio. The two
+/// branches are bounded differently, and neither transfers a song:
 ///
-/// What it does not do is download the next track. The player fetches its own
-/// segments; pulling more than a first slice ahead would spend his data on
-/// tracks he may never reach.
+///  * a video id: the stream manifest is resolved and the URL is held. No audio
+///    bytes are requested at all, and the proxy's byte cache - which downloads a
+///    whole track - is not touched.
+///  * a direct URL: one ranged request of at most [warmBytes], which for an HLS
+///    playlist (what SoundCloud returns) is a few hundred bytes. It buys a warm
+///    DNS, TLS and CDN edge; the bytes are thrown away on purpose.
+///
+/// The full track is still fetched, by the offline save, once he has actually
+/// listened to it.
 class AudioPrefetch {
   AudioPrefetch._();
 
-  /// The most prefetching will pull from a direct URL. An HLS playlist answers
-  /// in a few hundred bytes, so in practice this is the ceiling, not the cost.
+  /// The most prefetching will ever request from a direct URL. An HLS playlist
+  /// answers in a few hundred bytes, so in practice this is a ceiling.
   static const int warmBytes = 48 * 1024;
+
+  /// How a video id is warmed. Manifest only; see [AudioStreamingProxy.warmManifest].
+  static Future<bool> Function(String videoId) manifestWarmer =
+      AudioStreamingProxy.warmManifest;
+
+  /// How a direct URL is warmed. Returns the bytes read.
+  static Future<int> Function(String url) urlWarmer = _warmUrl;
+
+  /// Puts the two warmers back to the real ones.
+  @visibleForTesting
+  static void resetWarmers() {
+    manifestWarmer = AudioStreamingProxy.warmManifest;
+    urlWarmer = _warmUrl;
+  }
 
   static final http.Client _client = http.Client();
 
@@ -59,35 +76,37 @@ class AudioPrefetch {
     }
 
     if (choice.isDirect) {
-      await _warmUrl(choice.directUrl!);
+      await urlWarmer(choice.directUrl!);
       return;
     }
 
+    // Manifest only. Nothing here asks for the audio body, and nothing here
+    // fills the byte cache.
     try {
-      await AudioStreamingProxy.ensureStarted();
-      await AudioStreamingProxy.preloadStream(choice.videoId!);
+      await manifestWarmer(choice.videoId!);
     } catch (e) {
       debugPrint('Prefetch could not warm video ${choice.videoId}: $e');
     }
   }
 
-  /// A bounded read of the first bytes, thrown away on purpose: what it buys is
-  /// a warm connection and a warm edge, not a saved copy.
-  static Future<void> _warmUrl(String url) async {
+  /// A bounded read of the first bytes, thrown away on purpose.
+  static Future<int> _warmUrl(String url) async {
     try {
       final request = http.Request('GET', Uri.parse(url));
       request.headers['Range'] = 'bytes=0-${warmBytes - 1}';
       final response = await _client
           .send(request)
           .timeout(const Duration(seconds: 6));
-      if (response.statusCode >= 400) return;
+      if (response.statusCode >= 400) return 0;
       var read = 0;
       await for (final chunk in response.stream) {
         read += chunk.length;
         if (read >= warmBytes) break;
       }
+      return read;
     } catch (_) {
       // A prefetch that fails costs nothing; the real request will try again.
+      return 0;
     }
   }
 }
