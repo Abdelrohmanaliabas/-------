@@ -8,6 +8,7 @@ import '../../domain/models/song.dart';
 import 'albumaty_service.dart';
 import 'audio_file_validator.dart';
 import 'audio_resolution_race.dart';
+import 'audio_streaming_proxy.dart';
 import 'audio_url_guard.dart';
 import 'resolved_audio_info.dart';
 import 'source_memory.dart';
@@ -566,9 +567,29 @@ class SongAudioResolver {
     Song song,
     File targetFile, {
     void Function(double progress)? onProgress,
+    ResolvedAudioInfo? resolved,
   }) async {
-    final info = await resolveAudio(song);
+    final info = resolved ?? await resolveAudio(song);
     final duration = info.duration ?? song.duration;
+
+    // 0. Playback may already have fetched this exact audio into the proxy
+    //    cache. Those bytes are the track, so copying them costs nothing and
+    //    saves the second full transfer this used to make.
+    final cacheVideoId = info.videoId?.value ??
+        (song.id.startsWith('yt_') && song.id.length > 3
+            ? song.id.substring(3)
+            : null);
+    if (cacheVideoId != null && cacheVideoId.isNotEmpty) {
+      final promoted = await AudioStreamingProxy.promoteCachedAudio(
+        cacheVideoId,
+        targetFile,
+        duration,
+      );
+      if (promoted != null) {
+        debugPrint('♻️ Saved "${song.title}" from the bytes playback already fetched');
+        return promoted;
+      }
+    }
     final cleanTitle = _cleanText(song.title);
     final cleanArtist = _cleanText(song.artist);
     final query = cleanArtist.isNotEmpty ? '$cleanTitle $cleanArtist' : cleanTitle;

@@ -42,7 +42,20 @@ class AudioStreamingProxy {
 
   static Directory? _cacheDir;
 
+  /// Tests point this at a temp directory; the app uses the real cache.
+  @visibleForTesting
+  static Future<Directory> Function()? debugCacheDirectory;
+
+  /// A cache file smaller than this is not a track.
+  static const int minimumCacheBytes = 50000;
+
+  /// Completes when the transfer playback is making for a video has produced a
+  /// full cache file. This is what lets the offline save reuse those bytes
+  /// instead of fetching the same audio a second time.
+  static final Map<String, Completer<File?>> _playbackCacheDone = {};
+
   static Future<Directory> _getCacheDirectory() async {
+    if (debugCacheDirectory != null) return debugCacheDirectory!();
     if (_cacheDir != null) return _cacheDir!;
     final temp = await getTemporaryDirectory();
     final dir = Directory('${temp.path}/mazikty_stream_cache');
@@ -161,6 +174,66 @@ class AudioStreamingProxy {
     if (stream == null) return false;
     debugPrint('🔥 Manifest warmed for $videoId (no audio bytes requested)');
     return true;
+  }
+
+  /// The complete byte cache for a video, if playback has already fetched it.
+  static Future<File?> completedCacheFile(String videoId) async {
+    final dir = await _getCacheDirectory();
+    final file = File('${dir.path}/$videoId.m4a');
+    if (!await file.exists()) return null;
+    if (await file.length() <= minimumCacheBytes) return null;
+    return file;
+  }
+
+  /// Waits for the transfer playback already started, so its bytes can be saved
+  /// instead of downloaded again. Returns the file when it is complete.
+  static Future<File?> waitForCompletedCache(
+    String videoId, {
+    Duration timeout = const Duration(minutes: 10),
+  }) async {
+    final existing = await completedCacheFile(videoId);
+    if (existing != null) return existing;
+
+    final pending = _playbackCacheDone[videoId];
+    if (pending != null) {
+      try {
+        final file = await pending.future.timeout(timeout);
+        if (file != null && await file.exists()) return file;
+      } on TimeoutException {
+        debugPrint('⏳ Playback cache for $videoId did not finish in '
+            '${timeout.inMinutes}m; the save will fetch it itself');
+      }
+    }
+    return completedCacheFile(videoId);
+  }
+
+  /// Copies the cache playback already produced into [target].
+  ///
+  /// This is what keeps a played YouTube-sourced track to a single transfer:
+  /// the bytes were fetched to play it, and the same bytes become the offline
+  /// copy. Returns the duration when the copy worked, null when there was no
+  /// complete cache to copy.
+  static Future<Duration?> promoteCachedAudio(
+    String videoId,
+    File target,
+    Duration duration,
+  ) async {
+    final cached = await completedCacheFile(videoId);
+    if (cached == null) return null;
+    try {
+      if (target.existsSync()) target.deleteSync();
+      await cached.copy(target.path);
+      final written = target.existsSync() ? target.lengthSync() : 0;
+      if (written <= minimumCacheBytes) {
+        if (target.existsSync()) target.deleteSync();
+        return null;
+      }
+      debugPrint('♻️ Reused the playback cache for $videoId ($written bytes)');
+      return duration;
+    } catch (e) {
+      debugPrint('Could not reuse the playback cache for $videoId: $e');
+      return null;
+    }
   }
 
   /// Pre-fetches the best audio stream info for a video **and** starts the
@@ -398,6 +471,12 @@ class AudioStreamingProxy {
       req.response.headers.set(HttpHeaders.contentLengthHeader, totalBytes.toString());
     }
 
+    Completer<File?>? done;
+    if (!_playbackCacheDone.containsKey(videoId) && !await cacheFile.exists()) {
+      done = Completer<File?>();
+      _playbackCacheDone[videoId] = done;
+    }
+
     final tmpFile = File('${cacheFile.path}.tmp');
     IOSink? sink;
     try {
@@ -426,10 +505,11 @@ class AudioStreamingProxy {
         await sink.flush();
         await sink.close();
         sink = null;
-        if (bytesWritten > 50000 && await tmpFile.exists()) {
+        if (bytesWritten > minimumCacheBytes && await tmpFile.exists()) {
           if (await cacheFile.exists()) await cacheFile.delete();
           await tmpFile.rename(cacheFile.path);
           debugPrint('⚡ Stream fully cached for $videoId ($bytesWritten bytes)');
+          if (done != null && !done.isCompleted) done.complete(cacheFile);
         }
       }
     } catch (e) {
@@ -440,6 +520,10 @@ class AudioStreamingProxy {
       }
       if (await tmpFile.exists() && !await cacheFile.exists()) {
         try { await tmpFile.delete(); } catch (_) {}
+      }
+      if (done != null && !done.isCompleted) done.complete(null);
+      if (identical(_playbackCacheDone[videoId], done)) {
+        _playbackCacheDone.remove(videoId);
       }
       try {
         await req.response.close();
@@ -574,5 +658,6 @@ class AudioStreamingProxy {
     _songsRegistry.clear();
     _activeCachingTasks.clear();
     _manifestFetches.clear();
+    _playbackCacheDone.clear();
   }
 }

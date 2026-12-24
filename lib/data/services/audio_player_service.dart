@@ -59,6 +59,11 @@ class AudioPlayerService {
   Timer? _warmTimer;
   PlaybackAutoSave? _autoSave;
 
+  /// What each queued track resolved to, so the offline save knows whether
+  /// playback is already fetching its bytes and where from.
+  final Map<String, String> _sourceBySong = {};
+  final Map<String, String> _proxiedIdBySong = {};
+
   /// A track that cannot be played must fail, not retry forever.
   static final PlaybackAttemptTracker _attempts = PlaybackAttemptTracker();
   final _queueController = StreamController<List<Song>>.broadcast();
@@ -163,6 +168,8 @@ class AudioPlayerService {
       _queueController.add(_queue);
       ListeningHistoryService.recordSongPlayed(song);
       unawaited(NotificationPermission.ensureWhenPlaying());
+      // A track the player advanced to on its own is a track he listened to.
+      _scheduleAutoSave(song);
       _scheduleWarmAhead();
     });
 
@@ -226,6 +233,7 @@ class AudioPlayerService {
     );
 
     _lastResolvedSource = resolvedAudio.source;
+    _sourceBySong[song.id] = resolvedAudio.source;
 
     // Update queue element so UI slider & mini-player reflect real duration
     final qIndex = (_currentIndex >= 0 && _currentIndex < _queue.length && _queue[_currentIndex].id == song.id)
@@ -258,6 +266,7 @@ class AudioPlayerService {
     }
 
     if (choice.isDirect) {
+      _proxiedIdBySong.remove(song.id);
       final url = AudioUrlGuard.requirePlayable(
         choice.directUrl,
         origin: resolvedAudio.source,
@@ -273,6 +282,7 @@ class AudioPlayerService {
     final videoId = choice.videoId!;
     await AudioStreamingProxy.ensureStarted();
     _lastProxiedVideoId = videoId;
+    _proxiedIdBySong[song.id] = videoId;
     // Warm the manifest in the background: the proxy then answers the player's
     // first request without paying for it, and the manifest fetch is shared if
     // the player gets there first.
@@ -329,7 +339,7 @@ class AudioPlayerService {
 
       // Every track he actually plays is kept on the device, so the songs in his
       // ears today are the ones that work with no network tomorrow.
-      _scheduleAutoSave(song, _lastResolvedSource);
+      _scheduleAutoSave(song);
 
       _scheduleWarmAhead();
     } catch (e) {
@@ -359,7 +369,7 @@ class AudioPlayerService {
         _appended = 1;
         await _player.setAudioSources([fallbackSource], initialPosition: Duration.zero);
         await _player.play();
-        _scheduleAutoSave(song, _lastResolvedSource);
+        _scheduleAutoSave(song);
         _scheduleWarmAhead();
       } catch (fallbackErr) {
         if (fallbackErr.toString().contains('interrupted') ||
@@ -439,13 +449,26 @@ class AudioPlayerService {
 
   /// Starts the offline copy once the track has been listened to for a few
   /// seconds, not at second zero.
-  void _scheduleAutoSave(Song song, String source) {
+  ///
+  /// For a proxied track the save first waits for the transfer playback already
+  /// started. Those bytes are the track, so reusing them is what keeps a played
+  /// YouTube-sourced song to one transfer instead of two.
+  void _scheduleAutoSave(Song song) {
     unawaited(_autoSave?.cancel());
+    final source = _sourceBySong[song.id] ?? _lastResolvedSource;
+    final proxiedId = _proxiedIdBySong[song.id];
     final trigger = PlaybackAutoSave(
-      onReady: () => unawaited(DownloadService().autoSavePlayed(song, source: source)),
+      onReady: () => unawaited(_saveAfterPlayback(song, source, proxiedId)),
     );
     _autoSave = trigger;
     trigger.watch(_player.positionStream);
+  }
+
+  Future<void> _saveAfterPlayback(Song song, String source, String? proxiedId) async {
+    if (proxiedId != null && proxiedId.isNotEmpty) {
+      await AudioStreamingProxy.waitForCompletedCache(proxiedId);
+    }
+    await DownloadService().autoSavePlayed(song, source: source);
   }
 
   Future<void> playSong(Song song, {List<Song>? playlist}) async {
